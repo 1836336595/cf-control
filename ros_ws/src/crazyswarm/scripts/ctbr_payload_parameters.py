@@ -22,6 +22,7 @@ from slung_load_controller import attachment_points_from_yaml
 from slung_load_controller import link_lengths_vector
 from slung_load_controller import takeup_target_distance
 from slung_prelift_trajectory import SlungPreliftTrajectory
+from slung_potential_avoidance import pair_distances
 from slung_transport_guard import SlungSupportTrim
 from slung_transport_guard import SlungTransportGuard
 from slung_transport_integral import SlungDifferentialHoldIntegral
@@ -114,6 +115,10 @@ class PayloadParametersMixin:
         self.payload_takeup_link_angle_tolerance_rad = math.radians(10.0)
         self.payload_transport_link_gain_scale = 0.0
         self.payload_transport_steady_link_gain_scale = 1.0
+        self.payload_link_gain_scale_with_blend = True
+        self.payload_use_direct_link_gain_ramp = False
+        self.payload_disable_static_transport_feedback = False
+        self.payload_keep_support_trim = True
         self.payload_ramp_position_hold_gain_scale = 2.0
         self.payload_transport_position_hold_gain_scale = 0.0
         self.payload_transport_feedback_controller = "differential_integral"
@@ -181,6 +186,11 @@ class PayloadParametersMixin:
         self.payload_support_trim = SlungSupportTrim()
         self.payload_transport_integral = SlungDifferentialHoldIntegral()
         self.payload_transport_integral_enabled = False
+        self.payload_independent_potential_avoidance = {
+            "enabled": False, "r_min_m": .20, "r_act_m": .34,
+            "gain": 1.e-3, "max_accel_mps2": 1.2,
+            "barrier_epsilon_m": .005,
+        }
         self.payload_transport_integral_last_time = None
         self.payload_safety_reason = ""
         self.payload_minimum_vehicle_distance_m = math.nan
@@ -234,6 +244,229 @@ class PayloadParametersMixin:
                     "link_lengths_m",
                 )
                 self.payload_nominal_link_lengths = link_lengths.copy()
+                pos_fast_parameters = payload.get("pos_fast_controller", {})
+                coupled_parameters = payload.get("coupled_link_controller", None)
+                nominal_link_parameters = payload.get("nominal_link_feedforward", {})
+                link_gain_ramp_parameters = payload.get("link_gain_ramp", {})
+                yaw_integral_parameters = payload.get("transport_yaw_integral", {})
+                if not isinstance(yaw_integral_parameters, dict):
+                    raise ValueError("transport_yaw_integral 必须为映射")
+                yaw_integral_unknown = set(yaw_integral_parameters) - {
+                    "enabled", "gain_nm_per_rad_s", "limit_nm", "rate_limit_nmps"}
+                if yaw_integral_unknown:
+                    raise ValueError("transport_yaw_integral 参数名无效 %s" %
+                                     sorted(yaw_integral_unknown))
+                potential_parameters = payload.get("potential_avoidance", {})
+                independent_potential_parameters = payload.get(
+                    "independent_potential_avoidance", {})
+                if not isinstance(pos_fast_parameters, dict):
+                    raise ValueError("pos_fast_controller 必须为映射")
+                if coupled_parameters is not None and not isinstance(coupled_parameters, dict):
+                    raise ValueError("coupled_link_controller 必须为映射")
+                if not isinstance(nominal_link_parameters, dict):
+                    raise ValueError("nominal_link_feedforward 必须为映射")
+                if not isinstance(link_gain_ramp_parameters, dict):
+                    raise ValueError("link_gain_ramp 必须为映射")
+                if not isinstance(potential_parameters, dict):
+                    raise ValueError("potential_avoidance 必须为映射")
+                if not isinstance(independent_potential_parameters, dict):
+                    raise ValueError("independent_potential_avoidance 必须为映射")
+
+                def _bool_option(mapping, key, default, label):
+                    value = mapping.get(key, default)
+                    if not isinstance(value, (bool, np.bool_)):
+                        raise ValueError("%s 必须为布尔值" % label)
+                    return bool(value)
+
+                def _nonneg_float_option(mapping, key, default, label):
+                    value = mapping.get(key, default)
+                    if isinstance(value, (bool, np.bool_, str, bytes)):
+                        raise ValueError("%s 必须为非负有限数" % label)
+                    numeric = float(value)
+                    if not math.isfinite(numeric) or numeric < 0.0:
+                        raise ValueError("%s 必须为非负有限数" % label)
+                    return numeric
+
+                def _pos_float_option(mapping, key, default, label):
+                    value = mapping.get(key, default)
+                    if isinstance(value, (bool, np.bool_, str, bytes)):
+                        raise ValueError("%s 必须为正有限数" % label)
+                    numeric = float(value)
+                    if not math.isfinite(numeric) or numeric <= 0.0:
+                        raise ValueError("%s 必须为正有限数" % label)
+                    return numeric
+
+                yaw_integral_enabled = _bool_option(
+                    yaw_integral_parameters, "enabled", False,
+                    "transport_yaw_integral.enabled")
+                yaw_integral_gain = _nonneg_float_option(
+                    yaw_integral_parameters, "gain_nm_per_rad_s", 1.e-3,
+                    "transport_yaw_integral.gain_nm_per_rad_s")
+                yaw_integral_limit = _pos_float_option(
+                    yaw_integral_parameters, "limit_nm", 1.2e-3,
+                    "transport_yaw_integral.limit_nm")
+                yaw_integral_rate = _pos_float_option(
+                    yaw_integral_parameters, "rate_limit_nmps", 1.5e-4,
+                    "transport_yaw_integral.rate_limit_nmps")
+                nominal_enabled = _bool_option(
+                    nominal_link_parameters, "enabled", True,
+                    "nominal_link_feedforward.enabled")
+                nominal_method = str(nominal_link_parameters.get(
+                    "method", "analytic_or_central_diff"))
+                nominal_central_diff_dt_s = _pos_float_option(
+                    nominal_link_parameters, "central_diff_dt_s", 0.001,
+                    "nominal_link_feedforward.central_diff_dt_s")
+                null_space_mode = str(payload.get("null_space_mode", "static_radial"))
+                if null_space_mode not in (
+                        "static_radial", "potential_ch7", "potential_repulsive", "none"):
+                    raise ValueError("null_space_mode 必须是 static_radial/potential_ch7/potential_repulsive/none")
+                if null_space_mode == "none" and not getattr(self, "offline_replay", False):
+                    raise ValueError("null_space_mode=none 仅供离线回放")
+                potential_options = dict(
+                    r_min_m=_pos_float_option(potential_parameters, "r_min_m", .22,
+                                              "potential_avoidance.r_min_m"),
+                    r_max_m=_pos_float_option(potential_parameters, "r_max_m", .98,
+                                              "potential_avoidance.r_max_m"),
+                    r_act_m=_pos_float_option(potential_parameters, "r_act_m", .55,
+                                              "potential_avoidance.r_act_m"),
+                    gain_nm=_nonneg_float_option(potential_parameters, "gain_nm", .007,
+                                                 "potential_avoidance.gain_nm"),
+                    repulsive_gain=_nonneg_float_option(
+                        potential_parameters, "repulsive_gain", 3.e-4,
+                        "potential_avoidance.repulsive_gain"),
+                    tau_null_s=_pos_float_option(potential_parameters, "tau_null_s", .25,
+                                                 "potential_avoidance.tau_null_s"),
+                    zeta_null=_pos_float_option(potential_parameters, "zeta_null", 1.0,
+                                                "potential_avoidance.zeta_null"),
+                    max_null_rms_n=_pos_float_option(
+                        potential_parameters, "max_null_rms_n", .070,
+                        "potential_avoidance.max_null_rms_n"),
+                    barrier_epsilon_m=_pos_float_option(
+                        potential_parameters, "barrier_epsilon_m", .005,
+                        "potential_avoidance.barrier_epsilon_m"),
+                    max_filter_dt_s=_pos_float_option(
+                        potential_parameters, "max_filter_dt_s", .10,
+                        "potential_avoidance.max_filter_dt_s"),
+                    sync_potential_to_hold_reference=_bool_option(
+                        potential_parameters, "sync_potential_to_hold_reference", True,
+                        "potential_avoidance.sync_potential_to_hold_reference"),
+                )
+                independent_enabled = _bool_option(
+                    independent_potential_parameters, "enabled", False,
+                    "independent_potential_avoidance.enabled")
+                self.payload_independent_potential_avoidance = dict(
+                    enabled=independent_enabled,
+                    r_min_m=_pos_float_option(
+                        independent_potential_parameters, "r_min_m", .20,
+                        "independent_potential_avoidance.r_min_m"),
+                    r_act_m=_pos_float_option(
+                        independent_potential_parameters, "r_act_m", .34,
+                        "independent_potential_avoidance.r_act_m"),
+                    gain=_nonneg_float_option(
+                        independent_potential_parameters, "gain", 1.e-3,
+                        "independent_potential_avoidance.gain"),
+                    max_accel_mps2=_pos_float_option(
+                        independent_potential_parameters, "max_accel_mps2", 1.2,
+                        "independent_potential_avoidance.max_accel_mps2"),
+                    barrier_epsilon_m=_pos_float_option(
+                        independent_potential_parameters, "barrier_epsilon_m", .005,
+                        "independent_potential_avoidance.barrier_epsilon_m"),
+                )
+                ind = self.payload_independent_potential_avoidance
+                unknown = ((set(potential_parameters) - set(potential_options))
+                           | (set(independent_potential_parameters) - set(ind)))
+                if unknown:
+                    raise ValueError("势函数参数名无效 %s" % sorted(unknown))
+                if min(ind["r_min_m"], potential_options["r_min_m"]) <= .14:
+                    raise ValueError("势函数 r_min_m 必须大于 0.14 m")
+                if ind["r_act_m"] - ind["r_min_m"] <= ind["barrier_epsilon_m"]:
+                    raise ValueError("独立段 r_act_m 与 r_min_m 的间隔必须大于 barrier_epsilon_m")
+                if potential_options["zeta_null"] != 1.0:
+                    raise ValueError("potential_avoidance.zeta_null 必须为 1.0（临界阻尼）")
+                self.payload_link_gain_scale_with_blend = _bool_option(
+                    link_gain_ramp_parameters, "scale_with_transport_blend", True,
+                    "link_gain_ramp.scale_with_transport_blend")
+
+                pos_fast_perp_only = _bool_option(
+                    pos_fast_parameters, "perp_only", True,
+                    "pos_fast_controller.perp_only")
+                pos_fast_use_se3_ai = _bool_option(
+                    pos_fast_parameters, "use_se3_ai", True,
+                    "pos_fast_controller.use_se3_ai")
+                pos_fast_use_beta_vel = _bool_option(
+                    pos_fast_parameters, "use_beta_vel", True,
+                    "pos_fast_controller.use_beta_vel")
+                pos_fast_use_formation_ff = _bool_option(
+                    pos_fast_parameters, "use_formation_ff", True,
+                    "pos_fast_controller.use_formation_ff")
+                pos_fast_disable_static_pid = _bool_option(
+                    pos_fast_parameters, "disable_static_vehicle_pid", True,
+                    "pos_fast_controller.disable_static_vehicle_pid")
+                pos_fast_keep_support_trim = _bool_option(
+                    pos_fast_parameters, "keep_support_trim", True,
+                    "pos_fast_controller.keep_support_trim")
+                pos_fast_use_closed_loop_alpha = _bool_option(
+                    pos_fast_parameters, "use_closed_loop_angular_accel_in_ai", False,
+                    "pos_fast_controller.use_closed_loop_angular_accel_in_ai")
+
+                transport_force_mode = str(payload.get("transport_force_mode", "coupled"))
+                link_kq = float(payload["link_kq"])
+                link_komega = float(payload["link_komega"])
+                link_integral_gain = float(payload["link_integral_gain"])
+                link_force_limit = float(payload.get("link_force_correction_limit_n", 0.12))
+                link_force_rate_limit = float(payload.get(
+                    "link_force_correction_rate_limit_nps", 5.0))
+                if transport_force_mode == "pos_fast":
+                    self.payload_disable_static_transport_feedback = pos_fast_disable_static_pid
+                    self.payload_keep_support_trim = pos_fast_keep_support_trim
+                    self.payload_use_direct_link_gain_ramp = True
+                    use_closed_loop_alpha_in_ai = pos_fast_use_closed_loop_alpha
+                elif transport_force_mode == "coupled" and coupled_parameters is not None:
+                    link_kq = _nonneg_float_option(
+                        coupled_parameters, "kq", link_kq, "coupled_link_controller.kq")
+                    link_komega = _nonneg_float_option(
+                        coupled_parameters, "komega", link_komega,
+                        "coupled_link_controller.komega")
+                    link_integral_gain = _nonneg_float_option(
+                        coupled_parameters, "kq_integral", link_integral_gain,
+                        "coupled_link_controller.kq_integral")
+                    link_force_limit = _pos_float_option(
+                        coupled_parameters, "max_link_force_n", link_force_limit,
+                        "coupled_link_controller.max_link_force_n")
+                    link_force_rate_limit = _pos_float_option(
+                        coupled_parameters, "max_link_force_rate_nps", link_force_rate_limit,
+                        "coupled_link_controller.max_link_force_rate_nps")
+                    self.payload_disable_static_transport_feedback = _bool_option(
+                        coupled_parameters, "disable_static_vehicle_pid", True,
+                        "coupled_link_controller.disable_static_vehicle_pid")
+                    self.payload_keep_support_trim = _bool_option(
+                        coupled_parameters, "keep_support_trim", True,
+                        "coupled_link_controller.keep_support_trim")
+                    self.payload_use_direct_link_gain_ramp = True
+                    use_closed_loop_alpha_in_ai = _bool_option(
+                        coupled_parameters, "use_closed_loop_angular_accel_in_ai", False,
+                        "coupled_link_controller.use_closed_loop_angular_accel_in_ai")
+                else:
+                    self.payload_disable_static_transport_feedback = False
+                    self.payload_keep_support_trim = True
+                    self.payload_use_direct_link_gain_ramp = False
+                    use_closed_loop_alpha_in_ai = True
+                qid_conditioning = payload.get("qid_conditioning")
+                if qid_conditioning is not None and not isinstance(qid_conditioning, dict):
+                    raise ValueError("qid_conditioning 必须为字典")
+                qid_conditioning = qid_conditioning or {}
+                qid_max_deviation_deg = _nonneg_float_option(
+                    qid_conditioning, "max_deviation_deg",
+                    payload.get("qid_max_deviation_deg", 0.0),
+                    "qid_conditioning.max_deviation_deg")
+                qid_tension_blend_n = _nonneg_float_option(
+                    qid_conditioning, "tension_blend_n",
+                    payload.get("qid_tension_blend_n", 0.0),
+                    "qid_conditioning.tension_blend_n")
+                qid_filter_tau_s = _nonneg_float_option(
+                    qid_conditioning, "filter_tau_s",
+                    payload.get("qid_filter_tau_s", 0.0),
+                    "qid_conditioning.filter_tau_s")
                 enabled = payload.get("link_calibration_enabled", False)
                 if not isinstance(enabled, bool):
                     raise ValueError("link_calibration_enabled 必须为布尔值")
@@ -272,28 +505,53 @@ class PayloadParametersMixin:
                     c1=float(payload["c1"]),
                     force_norm_epsilon=float(payload["force_norm_epsilon"]),
                     tension_pinv_tolerance=float(payload["tension_pinv_tolerance"]),
-                    link_kq=float(payload["link_kq"]),
-                    link_komega=float(payload["link_komega"]),
-                    link_integral_gain=float(payload["link_integral_gain"]),
+                    link_kq=link_kq,
+                    link_komega=link_komega,
+                    link_integral_gain=link_integral_gain,
                     link_integral_limit=np.asarray(
                         payload["link_integral_limit"], dtype=float
                     ),
                     outward_bias_fraction=float(payload.get("outward_bias_fraction", 0.0)),
                     outward_bias_max_n=float(payload.get("outward_bias_max_n", 0.0)),
                     force_dot_limit_nps=float(payload.get("force_dot_limit_nps", 20.0)),
-                    link_force_correction_limit_n=float(payload.get(
-                        "link_force_correction_limit_n", 0.12
-                    )),
-                    link_force_correction_rate_limit_nps=float(payload.get(
-                        "link_force_correction_rate_limit_nps", 5.0
-                    )),
-                    transport_force_mode=str(payload.get("transport_force_mode", "coupled")),
+                    link_force_correction_limit_n=link_force_limit,
+                    link_force_correction_rate_limit_nps=link_force_rate_limit,
+                    transport_force_mode=transport_force_mode,
+                    null_space_mode=null_space_mode,
+                    potential_avoidance=potential_options,
                     se3_kx=float(payload.get("velocity_free_kx", 1.0)),
                     se3_kxtilde=float(payload.get("velocity_free_kxtilde", 16.0)),
                     se3_W=getattr(self, "payload_velocity_free_W", None),
                     se3_d=getattr(self, "payload_velocity_free_d", None),
                     se3_force_limit_n=getattr(
                         self, "payload_velocity_free_force_limit_n", 7.060788),
+                    transport_yaw_integral_enabled=yaw_integral_enabled,
+                    transport_yaw_integral_gain_nm_per_rad_s=yaw_integral_gain,
+                    transport_yaw_integral_limit_nm=yaw_integral_limit,
+                    transport_yaw_integral_rate_limit_nmps=yaw_integral_rate,
+                    pos_fast_kp=pos_fast_parameters.get(
+                        "kp", payload.get("pos_fast_kp", [6.0, 6.0, 6.0])),
+                    pos_fast_kv=pos_fast_parameters.get(
+                        "kv", payload.get("pos_fast_kv", [4.0, 4.0, 4.0])),
+                    pos_fast_perp_only=pos_fast_perp_only,
+                    pos_fast_use_se3_ai=pos_fast_use_se3_ai,
+                    pos_fast_use_beta_vel=pos_fast_use_beta_vel,
+                    pos_fast_use_formation_ff=pos_fast_use_formation_ff,
+                    pos_fast_max_perp_force_n=_pos_float_option(
+                        pos_fast_parameters, "max_perp_force_n",
+                        payload.get("pos_fast_max_perp_force_n", 0.40),
+                        "pos_fast_controller.max_perp_force_n"),
+                    pos_fast_max_perp_force_rate_nps=_pos_float_option(
+                        pos_fast_parameters, "max_perp_force_rate_nps",
+                        payload.get("pos_fast_max_perp_force_rate_nps", 20.0),
+                        "pos_fast_controller.max_perp_force_rate_nps"),
+                    use_closed_loop_angular_accel_in_ai=use_closed_loop_alpha_in_ai,
+                    nominal_link_feedforward_enabled=nominal_enabled,
+                    nominal_link_feedforward_method=nominal_method,
+                    nominal_link_central_diff_dt_s=nominal_central_diff_dt_s,
+                    qid_max_deviation_deg=qid_max_deviation_deg,
+                    qid_tension_blend_n=qid_tension_blend_n,
+                    qid_filter_tau_s=qid_filter_tau_s,
                 )
                 self.slung_controller = SlungLoadController(load_cfg)
                 self.payload_height_m = float(size[2])
@@ -594,7 +852,14 @@ class PayloadParametersMixin:
                         "transport_feedback_controller 必须为 differential_integral 或 native_position_pid")
                 if (self.payload_transport_feedback_controller == "native_position_pid"
                         and load_cfg.transport_force_mode != "reference_cascade"):
-                    raise ValueError("native_position_pid 仅支持 reference_cascade")
+                    if not self.payload_disable_static_transport_feedback:
+                        raise ValueError("native_position_pid 仅支持 reference_cascade")
+                    # Keep the mode switch one-line in YAML when static
+                    # vehicle PID isolation is enabled for coupled/pos_fast.
+                    rospy.logwarn(
+                        "transport_force_mode=%s disables legacy native_position_pid",
+                        load_cfg.transport_force_mode)
+                    self.payload_transport_feedback_controller = "differential_integral"
                 self.payload_transport_pid_integral_gain_scale = float(payload.get(
                     "transport_position_pid_integral_gain_scale", 1.0))
                 self.payload_transport_pid_integral_limit_scale = float(payload.get(
@@ -639,8 +904,6 @@ class PayloadParametersMixin:
                     raise ValueError("reference_cascade 需要启用姿态/平衡构型参考以及正的位置保持增益")
                 if self.payload_circle_config.mode in ("circle", "figure_eight", "attitude_cone"):
                     mode = self.payload_circle_config.mode
-                    if load_cfg.transport_force_mode != "reference_cascade":
-                        raise ValueError("payload %s 轨迹需要 reference_cascade" % mode)
                     if str(rospy.get_param(TRAJECTORY_PARAMETER_ROOT + "/trajectory_mode", "circle")) != "hover":
                         raise ValueError("payload %s 轨迹需要 ctbr_trajectory.trajectory_mode=hover" % mode)
                     reference_type = {"circle":PayloadCircleReference,
@@ -674,7 +937,12 @@ class PayloadParametersMixin:
                     setattr(self, "payload_attitude_trim_feedback_" + name, value)
                 if (self.payload_attitude_trim_enabled
                         and load_cfg.transport_force_mode != "reference_cascade"):
-                    raise ValueError("transport_attitude_trim 仅支持 reference_cascade")
+                    if not self.payload_disable_static_transport_feedback:
+                        raise ValueError("transport_attitude_trim 仅支持 reference_cascade")
+                    rospy.logwarn(
+                        "transport_force_mode=%s disables legacy transport_attitude_trim",
+                        load_cfg.transport_force_mode)
+                    self.payload_attitude_trim_enabled = False
                 self.payload_attitude_trim_parameters = dict(
                     gain_per_s=payload.get("transport_attitude_trim_gain_per_s", [.05, .05, .02]),
                     max_offset_m=payload.get("transport_attitude_trim_limit_m", .01),
@@ -696,10 +964,25 @@ class PayloadParametersMixin:
                     height_error_m=float(payload.get("transport_height_error_limit_m", 0.08)),
                     confirm_s=float(payload.get("transport_fault_confirm_s", 0.20)),
                 )
+                support_lower_limit = (
+                    float(payload.get("transport_support_trim_lower_limit_n", 0.0))
+                    if self.payload_disable_static_transport_feedback
+                    else 0.0
+                )
+                support_attitude_gain = (
+                    float(payload.get("transport_support_attitude_integral_gain_n_per_rad_s", 0.0))
+                    if self.payload_disable_static_transport_feedback
+                    else 0.0
+                )
+                support_attitude_rate = float(payload.get(
+                    "transport_support_attitude_trim_rate_nps", 0.015))
                 self.payload_support_trim = SlungSupportTrim(
                     limit_n=float(payload.get("transport_support_trim_limit_n", 0.25)),
                     integral_gain=float(payload.get("transport_support_integral_gain_npm_s", 0.20)),
                     rate_limit_nps=float(payload.get("transport_support_trim_rate_nps", 0.03)),
+                    lower_limit_n=support_lower_limit,
+                    attitude_integral_gain=support_attitude_gain,
+                    attitude_rate_limit_nps=support_attitude_rate,
                 )
                 self.payload_transport_integral_enabled = payload.get("transport_hold_integral_enabled", False)
                 if not isinstance(self.payload_transport_integral_enabled, bool):
@@ -781,6 +1064,18 @@ class PayloadParametersMixin:
                 self.payload_takeup_target_distance_m = takeup_target_distance(
                     load_cfg.link_lengths_m, self.payload_takeup_pre_tension_slack_m
                 )
+                if ind["enabled"] or null_space_mode in ("potential_ch7", "potential_repulsive"):
+                    equilibrium = self.slung_controller.equilibrium_link_units(np.eye(3))
+                    # Check the contracted equilibrium without the extra TAKEUP
+                    # outward margin, which disappears under cable tension.
+                    positions = (load_cfg.attachment_points_m
+                                 - self.payload_takeup_target_distance_m * equilibrium).T
+                    spacing = float(min(pair_distances(positions)))
+                    if ind["enabled"] and ind["r_act_m"] > spacing - .05:
+                        raise ValueError("独立段 r_act_m 必须比收绳平衡最小机距 %.3f m 至少小 0.05 m"
+                                         % spacing)
+                    rospy.loginfo("零空间模式 %s，收绳平衡最小机距 %.3f m，独立段排斥启用=%s",
+                                  null_space_mode, spacing, ind["enabled"])
                 inertia_diag = load_cfg.payload_inertia_kgm2
                 self.payload_attitude_gain = inertia_diag * (
                     2.0 * math.pi * attitude_bandwidth

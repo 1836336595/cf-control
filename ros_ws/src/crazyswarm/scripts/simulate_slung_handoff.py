@@ -567,7 +567,8 @@ def run_simulation(directory, parameter_overrides=None, pose_delay_s=None,
                    post_handoff_s=None, time_limit_s=None, initial_tilt_deg=0.0,
                    mocap_rate_alpha=0.2, render=False, record=None,
                    target_payload_height_m=None, verify_controlled_fault_descent=False,
-                   simulation_config_path=None):
+                   simulation_config_path=None, start_from_ground=False,
+                   squeeze_force_n=0., yaw_bias_force_n=0.):
     """Return measurable handoff outcomes and save truth + real controller CSVs."""
     simulation_input = load_simulation_config(simulation_config_path, parameter_overrides)
     simulation = resolve_simulation_settings(
@@ -636,13 +637,18 @@ def run_simulation(directory, parameter_overrides=None, pose_delay_s=None,
     anchors = resolve_initial_vehicle_positions(
         manager._payload_takeup_positions() + initial_attachments - nominal_attachments,
         simulation["initial_vehicle_positions_m"])
+    base = default_config()
+    config = build_physics_config(base, manager, simulation)
+    if start_from_ground:
+        anchors[:, 2] = float(config.body_size[2]) / 2.
     manager.latest_payload_state = dict(
         nominal_payload, position=initial_payload_center.copy(), rotation=initial_payload_rotation.copy())
     manager.last_valid_payload_geometry = manager.latest_payload_state
     for vehicle, position in zip(manager.vehicles, anchors):
         vehicle.trajectory.reset(position, 0.0, 0.0)
-        vehicle.trajectory.phase = "height_correction"
-        vehicle.trajectory.phase_start_time = 0.0
+        if not start_from_ground:
+            vehicle.trajectory.phase = "height_correction"
+            vehicle.trajectory.phase_start_time = 0.0
     if target_payload_height_m is not None:
         target_payload_height_m = float(target_payload_height_m)
         if not np.isfinite(target_payload_height_m) or target_payload_height_m <= 0.0:
@@ -671,8 +677,8 @@ def run_simulation(directory, parameter_overrides=None, pose_delay_s=None,
         ekf_host_filter_max_dt_s=float(manager.vehicles[0].ekf_velocity_filter.max_dt),
     )
     snapshot["simulation_runtime"]["initial_vehicle_positions_m"] = anchors.tolist()
-    base = default_config()
-    config = build_physics_config(base, manager, simulation)
+    snapshot["simulation_runtime"].update(start_from_ground=start_from_ground,
+                                          squeeze_force_n=squeeze_force_n)
     validation_ground_center_z = float(config.body_size[2]) / 2.0
     if validation_enabled or verify_controlled_fault_descent:
         set_validation_ground_reference(
@@ -700,7 +706,35 @@ def run_simulation(directory, parameter_overrides=None, pose_delay_s=None,
     snapshot["simulation_runtime"]["effective_plant"]["payload_inertia_kgm2"] = list(config.payload_inertia_kgm2)
     for index, vehicle in enumerate(manager.vehicles):
         vehicle.thrust_raw_scale = config.bridge_thrust_raw_scale[index]
-    model = CrazySwarmSlungModel(
+    if (not np.isfinite(squeeze_force_n) or squeeze_force_n < 0.
+            or not np.isfinite(yaw_bias_force_n) or yaw_bias_force_n < 0.):
+        raise ValueError("disturbance force magnitudes must be finite and nonnegative")
+
+    class DisturbedModel(CrazySwarmSlungModel):
+        """Optional equal-opposite squeeze and realistic per-vehicle yaw bias."""
+        def _apply_commands(self, commands, dt):
+            super()._apply_commands(commands, dt)
+            if squeeze_force_n and handoff_time is not None and (
+                    22. <= self.data.time - handoff_time < 23.5):
+                a, b = self._vehicle_body_ids[1:3]
+                delta = self.data.xpos[b, :2] - self.data.xpos[a, :2]
+                force = squeeze_force_n * delta / max(np.linalg.norm(delta), 1.e-9)
+                self.data.xfrc_applied[a, :2] += force
+                self.data.xfrc_applied[b, :2] -= force
+            elapsed = (self.data.time - handoff_time if handoff_time is not None else -1.)
+            if not yaw_bias_force_n or not 8. <= elapsed < 60.:
+                return
+            load_position = self.data.xpos[self._load_body_id, :2]
+            for body_id, site_id in zip(self._vehicle_body_ids,
+                                        self._attachment_site_ids):
+                radius = self.data.site_xpos[site_id, :2] - load_position
+                radius_norm = float(np.linalg.norm(radius))
+                if radius_norm > 1.e-6:
+                    tangent = np.array([-radius[1], radius[0]]) / radius_norm
+                    self.data.xfrc_applied[body_id, :2] += yaw_bias_force_n * tangent
+
+    model_type = DisturbedModel if squeeze_force_n or yaw_bias_force_n else CrazySwarmSlungModel
+    model = model_type(
         render=render,
         record=str(record) if record is not None else None,
         config=config,
@@ -744,6 +778,8 @@ def run_simulation(directory, parameter_overrides=None, pose_delay_s=None,
                                np.array([0.0, 0.0, v.mass * 9.80665]))
                 for v in config.vehicles]
 
+    if start_from_ground:
+        commands = [VehicleCommand(0., np.zeros(3), np.zeros(3)) for _ in config.vehicles]
     previous_pose = None
     filtered_rates = np.zeros((3, 3))
 
@@ -937,7 +973,17 @@ def run_simulation(directory, parameter_overrides=None, pose_delay_s=None,
             saturated = False
             for index, (vehicle, state, command) in enumerate(zip(manager.vehicles, states, latest_commands)):
                 saturated |= bool(np.any(np.abs(command.body_rate) >= vehicle.controller.config.max_body_rate - 1e-6))
+                override = manager.last_transport_overrides.get(id(vehicle), {})
                 trace.append(dict(
+                    desired_tension_n=override.get("desired_tension", np.nan),
+                    payload_yaw_integral_moment_nm=override.get(
+                        "payload_yaw_integral_moment_nm", np.nan),
+                    payload_yaw_integral_active=override.get(
+                        "payload_yaw_integral_active", False),
+                    null_space_applied_rms_n=override.get("null_space_applied_rms_n", np.nan),
+                    null_space_wrench_residual_inf=override.get("null_space_wrench_residual_inf", np.nan),
+                    thrust_fraction=command.thrust / vehicle.controller.config.max_command_thrust,
+                    landing_stage=manager.payload_validation_landing_stage,
                     control_time_s=now, flight_phase=phase, vehicle_id=vehicle.vehicle_id,
                     control_interval_s=control_interval,
                     fleet_control_dt_s=float(manager.payload_control_dt),
@@ -1029,6 +1075,7 @@ def run_simulation(directory, parameter_overrides=None, pose_delay_s=None,
                          for vehicle in manager.vehicles]
         result = dict(
             success=failure is None, failure=failure, control_rate_hz=manager.rate_hz,
+            payload_ready_at_exit=bool(manager._payload_ready(float(model.data.time))),
             control_schedule_mode=schedule_mode,
             control_interval_pattern_sample_count=len(control_intervals),
             control_interval_min_s=schedule_metadata["minimum_interval_s"],
@@ -1100,6 +1147,7 @@ def run_simulation(directory, parameter_overrides=None, pose_delay_s=None,
             post_handoff_s=post_handoff_s,
             payload_safety_reason=manager.payload_safety_reason,
             rate_saturation_fraction=saturation_fraction,
+            yaw_bias_force_per_vehicle_n=float(yaw_bias_force_n),
             final_payload_target_m=target.tolist() if target is not None else None,
             final_payload_position_error_m=position_error,
             final_payload_height_m=float(model.payload_state()["position"][2]),

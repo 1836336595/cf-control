@@ -127,7 +127,8 @@ class PayloadConeReference:
 
 
 def equilibrium_cable_reference(rotation, body_rate, body_rate_dot,
-                                allocation_map, internal_bias, gravity_force):
+                                allocation_map, internal_bias, gravity_force,
+                                bias_rate=None, bias_acceleration=None):
     """Differentiate static gravity-balanced cable directions analytically.
 
     allocation_map is P.T @ inv(P @ P.T), with stacked three-vector vehicle
@@ -155,6 +156,12 @@ def equilibrium_cable_reference(rotation, body_rate, body_rate_dot,
         rates.append(rate)
         accelerations.append(acceleration)
     force, rate, acceleration = (np.asarray(values).T for values in (forces, rates, accelerations))
+    if bias_rate is not None:
+        derivative = _array(bias_rate, "bias_rate", (9,)).reshape(3, 3).T
+        rate += rotation @ derivative
+        acceleration += 2.*rdot @ derivative
+    if bias_acceleration is not None:
+        acceleration += rotation @ _array(bias_acceleration, "bias_acceleration", (9,)).reshape(3, 3).T
     norms = np.linalg.norm(force, axis=0)
     if (not all(np.all(np.isfinite(value)) for value in (force, rate, acceleration, norms))
             or np.any(norms <= 1.e-12)):

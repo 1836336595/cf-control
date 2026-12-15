@@ -416,7 +416,9 @@ class TransportVehicleController:
                 hold_scale = float(target.get(
                     "transport_position_hold_gain_scale", 0.0
                 ))
-            if (not native_transport_pid and transport_blend > 0.0 and math.isfinite(hold_scale) and
+            if (not native_transport_pid
+                    and not bool(target.get("disable_static_transport_feedback", False))
+                    and transport_blend > 0.0 and math.isfinite(hold_scale) and
                     hold_scale > 0.0):
                 hold_position_error = state["position"] - np.asarray(
                     target.get("position_hold_position", target["position"]), dtype=float

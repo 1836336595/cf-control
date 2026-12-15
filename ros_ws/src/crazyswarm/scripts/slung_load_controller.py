@@ -18,6 +18,7 @@ import math
 import numpy as np
 
 from slung_attitude_integral import SlungAttitudeMomentIntegral
+from slung_potential_avoidance import NullSpacePotentialFilter, pair_distances
 
 
 def smoothstep5_profile(elapsed, duration):
@@ -807,6 +808,36 @@ class SlungLoadConfig:
     se3_d: object = None
     se3_force_limit_n: float = 7.060788
     se3_moment_limit_nm: object = None
+    transport_yaw_integral_enabled: bool = False
+    transport_yaw_integral_gain_nm_per_rad_s: float = 1.e-3
+    transport_yaw_integral_limit_nm: float = 1.2e-3
+    transport_yaw_integral_rate_limit_nmps: float = 1.5e-4
+    # ``pos_fast`` uses the same SE(3) cable acceleration as ``coupled`` (with
+    # optional reference angular acceleration in ``a_i``) and closes the
+    # aircraft loop on the dynamically desired cable anchor.
+    pos_fast_kp: object = None
+    pos_fast_kv: object = None
+    pos_fast_perp_only: bool = True
+    pos_fast_use_se3_ai: bool = True
+    pos_fast_use_beta_vel: bool = True
+    pos_fast_use_formation_ff: bool = True
+    pos_fast_max_perp_force_n: float = 0.40
+    pos_fast_max_perp_force_rate_nps: float = 20.0
+    use_closed_loop_angular_accel_in_ai: bool = True
+    nominal_link_feedforward_enabled: bool = False
+    nominal_link_feedforward_method: str = "analytic_or_central_diff"
+    nominal_link_central_diff_dt_s: float = 0.001
+    null_space_mode: str = "static_radial"
+    potential_avoidance: object = None
+    # Optional conditioning on closed-loop desired cable direction q_id:
+    # - qid_max_deviation_deg > 0 smoothly bounds geodesic deviation from q_nom
+    # - qid_tension_blend_n > 0 replaces the hard signed_tension<=0 jump with a
+    #   C^1 smoothstep blend toward measured q to prevent 35 Hz chattering
+    # - qid_filter_tau_s > 0 low-pass filters only the closed-loop excursion
+    #   (q_id - q_nom), keeping open-loop trajectory tracking lag-free.
+    qid_max_deviation_deg: float = 0.0
+    qid_tension_blend_n: float = 0.0
+    qid_filter_tau_s: float = 0.0
 
     def __post_init__(self):
         raw_inertia = np.asarray(self.payload_inertia_kgm2, dtype=object)
@@ -819,8 +850,65 @@ class SlungLoadConfig:
             raise ValueError("payload inertia_diag_kgm2 violates the principal-moment triangle inequality")
         self.payload_inertia_kgm2 = inertia.copy()
         if (not isinstance(self.transport_force_mode, str) or
-                self.transport_force_mode not in ("coupled", "reference_cascade")):
-            raise ValueError("transport_force_mode must be coupled or reference_cascade")
+                self.transport_force_mode not in ("coupled", "reference_cascade", "pos_fast")):
+            raise ValueError(
+                "transport_force_mode must be coupled, reference_cascade, or pos_fast")
+        if not isinstance(self.null_space_mode, str) or self.null_space_mode not in (
+                "static_radial", "potential_ch7", "potential_repulsive", "none"):
+            raise ValueError(
+                "null_space_mode must be static_radial, potential_ch7, potential_repulsive, or none")
+        if self.potential_avoidance is None:
+            self.potential_avoidance = {}
+        if not isinstance(self.potential_avoidance, dict):
+            raise ValueError("potential_avoidance must be a mapping")
+        for name in ("pos_fast_kp", "pos_fast_kv"):
+            value = getattr(self, name)
+            if value is None:
+                value = np.ones(3)
+            raw = np.asarray(value, dtype=object).reshape(-1)
+            if any(isinstance(v, (bool, np.bool_)) for v in raw):
+                raise ValueError("%s must contain three nonnegative finite values" % name)
+            value = np.asarray(raw, dtype=float)
+            if value.size == 1:
+                value = np.full(3, float(value[0]))
+            if value.size != 3 or not np.all(np.isfinite(value)) or np.any(value < 0.0):
+                raise ValueError("%s must contain three nonnegative finite values" % name)
+            setattr(self, name, value.copy())
+        for name in (
+                "pos_fast_perp_only", "pos_fast_use_se3_ai",
+                "pos_fast_use_beta_vel", "pos_fast_use_formation_ff",
+                "use_closed_loop_angular_accel_in_ai",
+                "nominal_link_feedforward_enabled"):
+            flag = getattr(self, name)
+            if not isinstance(flag, (bool, np.bool_)):
+                raise ValueError("%s must be boolean" % name)
+            setattr(self, name, bool(flag))
+        if (not isinstance(self.nominal_link_feedforward_method, str) or
+                self.nominal_link_feedforward_method not in (
+                    "analytic_or_central_diff", "analytic", "central_diff")):
+            raise ValueError(
+                "nominal_link_feedforward_method must be analytic_or_central_diff, analytic, or central_diff")
+        for name in (
+                "pos_fast_max_perp_force_n", "pos_fast_max_perp_force_rate_nps",
+                "nominal_link_central_diff_dt_s"):
+            raw_limit = getattr(self, name)
+            if isinstance(raw_limit, (bool, np.bool_)):
+                raise ValueError("pos_fast and nominal link limits must be positive and finite")
+            limit_val = float(raw_limit)
+            if not math.isfinite(limit_val) or limit_val <= 0.0:
+                raise ValueError("pos_fast and nominal link limits must be positive and finite")
+            setattr(self, name, limit_val)
+        for name in (
+                "qid_max_deviation_deg", "qid_tension_blend_n", "qid_filter_tau_s"):
+            raw_opt = getattr(self, name)
+            if isinstance(raw_opt, (bool, np.bool_)):
+                raise ValueError("%s must be finite and nonnegative" % name)
+            opt_val = float(raw_opt)
+            if not math.isfinite(opt_val) or opt_val < 0.0:
+                raise ValueError("%s must be finite and nonnegative" % name)
+            if name == "qid_max_deviation_deg" and opt_val >= 180.0:
+                raise ValueError("qid_max_deviation_deg must be less than 180")
+            setattr(self, name, opt_val)
         self.se3_kx = float(self.se3_kx)
         self.se3_kxtilde = float(self.se3_kxtilde)
         if (not math.isfinite(self.se3_kx) or self.se3_kx <= 0. or
@@ -849,6 +937,16 @@ class SlungLoadConfig:
         self.se3_moment_limit_nm = float(self.se3_moment_limit_nm)
         if not math.isfinite(self.se3_moment_limit_nm) or self.se3_moment_limit_nm <= 0.:
             raise ValueError("SE(3) moment limit must be positive and finite")
+        for name in ("transport_yaw_integral_gain_nm_per_rad_s",
+                     "transport_yaw_integral_limit_nm",
+                     "transport_yaw_integral_rate_limit_nmps"):
+            value = float(getattr(self, name))
+            if not math.isfinite(value) or value < 0. or (
+                    name != "transport_yaw_integral_gain_nm_per_rad_s" and value <= 0.):
+                raise ValueError("%s must be positive and finite" % name)
+            setattr(self, name, value)
+        if not isinstance(self.transport_yaw_integral_enabled, (bool, np.bool_)):
+            raise ValueError("transport_yaw_integral_enabled must be boolean")
         source = self.link_length_m if self.link_lengths_m is None else self.link_lengths_m
         self.link_lengths_m = link_lengths_vector(source)
         self.link_length_m = float(np.mean(self.link_lengths_m))
@@ -867,7 +965,30 @@ class SlungLoadController:
         self.previous_payload_rotation = None
         self.previous_vehicle_forces = None
         self.previous_perpendicular_forces = None
+        self.previous_pos_fast_forces = None
+        self.previous_nominal_link_units = None
+        self.previous_nominal_link_rates = None
+        self.filtered_qid_deltas = None
+        self._transport_yaw_integral_moment_nm = 0.0
+        self._transport_yaw_integral_tick = None
         self._validate()
+        self._allocation_matrix_cache = self._allocation_matrix()
+        self._allocation_gram = self._allocation_matrix_cache @ self._allocation_matrix_cache.T
+        self._allocation_singular = (np.linalg.cond(self._allocation_gram)
+                                     > 1.0 / self.config.tension_pinv_tolerance)
+        self.sync_potential_to_hold_reference = bool(
+            self.config.potential_avoidance.get("sync_potential_to_hold_reference", True))
+        potential_filter_options = dict(self.config.potential_avoidance)
+        potential_filter_options.pop("sync_potential_to_hold_reference", None)
+        self.null_space_potential = NullSpacePotentialFilter(
+            self._allocation_matrix_cache,
+            mode=self.config.null_space_mode, tolerance=self.config.tension_pinv_tolerance,
+            **potential_filter_options)
+        self._potential_equilibrium_cache_rotation = None
+        self._potential_equilibrium_cache_lengths = None
+        self._potential_equilibrium_cache_units = None
+        self._potential_equilibrium_cache_force = None
+        self._potential_equilibrium_residual = math.nan
 
     def _validate(self):
         cfg = self.config
@@ -895,6 +1016,18 @@ class SlungLoadController:
         self.previous_payload_rotation = None
         self.previous_vehicle_forces = None
         self.previous_perpendicular_forces = None
+        self.previous_pos_fast_forces = None
+        self.previous_nominal_link_units = None
+        self.previous_nominal_link_rates = None
+        self.filtered_qid_deltas = None
+        self._transport_yaw_integral_moment_nm = 0.0
+        self._transport_yaw_integral_tick = None
+        self.null_space_potential.reset()
+        self._potential_equilibrium_cache_rotation = None
+        self._potential_equilibrium_cache_lengths = None
+        self._potential_equilibrium_cache_units = None
+        self._potential_equilibrium_cache_force = None
+        self._potential_equilibrium_residual = math.nan
         self.reset_attitude_integral()
 
     def reset_attitude_integral(self):
@@ -925,6 +1058,305 @@ class SlungLoadController:
         if delta_norm > maximum_step:
             force = previous + delta * (maximum_step / max(delta_norm, 1.0e-12))
         return force.copy(), force.copy()
+
+    def _condition_desired_link_direction(
+            self, allocated_qid, q_measured, q_nom, signed_tension, dt, index):
+        """Smoothly bound and blend ``q_id`` without discontinuous jumps."""
+        q_bounded = allocated_qid.copy()
+        max_dev_deg = float(self.config.qid_max_deviation_deg)
+        if max_dev_deg > 0.0:
+            theta_max = math.radians(max_dev_deg)
+            cos_a = float(np.clip(q_nom @ q_bounded, -1.0, 1.0))
+            angle = math.acos(cos_a)
+            if angle > 1.0e-9:
+                tangent = q_bounded - cos_a * q_nom
+                t_norm = float(np.linalg.norm(tangent))
+                if t_norm < 1.0e-9:
+                    tangent = q_measured - float(q_nom @ q_measured) * q_nom
+                    t_norm = float(np.linalg.norm(tangent))
+                if t_norm >= 1.0e-9:
+                    tangent /= t_norm
+                    bounded_angle = theta_max * math.tanh(angle / theta_max)
+                    q_bounded = _normalize(
+                        math.cos(bounded_angle) * q_nom
+                        + math.sin(bounded_angle) * tangent,
+                        q_nom,
+                    )
+                else:
+                    q_bounded = q_nom.copy()
+
+        blend_n = float(self.config.qid_tension_blend_n)
+        if blend_n <= 0.0:
+            # Legacy hard switch: hold measured direction when allocation asks
+            # for compression.
+            q_target = q_measured.copy() if signed_tension <= 0.0 else q_bounded
+        else:
+            s = float(np.clip(signed_tension / blend_n, 0.0, 1.0))
+            alpha = s * s * (3.0 - 2.0 * s)
+            if alpha <= 0.0:
+                q_target = q_measured.copy()
+            elif alpha >= 1.0:
+                q_target = q_bounded
+            else:
+                # Geodesic SLERP on S^2 keeps constant-speed smooth transitions
+                # even when q_measured and q_bounded are far apart.
+                cos_ab = float(np.clip(q_measured @ q_bounded, -1.0, 1.0))
+                phi = math.acos(cos_ab)
+                if phi < 1.0e-7 or math.pi - phi < 1.0e-5:
+                    q_target = _normalize(
+                        (1.0 - alpha) * q_measured + alpha * q_bounded,
+                        q_measured,
+                    )
+                else:
+                    sin_phi = math.sin(phi)
+                    q_target = _normalize(
+                        (math.sin((1.0 - alpha) * phi) / sin_phi) * q_measured
+                        + (math.sin(alpha * phi) / sin_phi) * q_bounded,
+                        q_measured,
+                    )
+
+        tau = float(self.config.qid_filter_tau_s)
+        if tau <= 0.0:
+            return q_target
+
+        delta_target = q_target - q_nom
+        if self.filtered_qid_deltas is None:
+            self.filtered_qid_deltas = [None, None, None]
+        if self.filtered_qid_deltas[index] is None:
+            self.filtered_qid_deltas[index] = delta_target.copy()
+            return _normalize(q_nom + delta_target, q_nom)
+
+        gain = float(dt) / (tau + float(dt))
+        delta_prev = self.filtered_qid_deltas[index]
+        delta_filt = delta_prev + gain * (delta_target - delta_prev)
+        self.filtered_qid_deltas[index] = delta_filt
+        return _normalize(q_nom + delta_filt, q_nom)
+
+    def _limit_pos_fast_force(self, force, previous, dt):
+        """Apply the independent ``pos_fast`` lateral-force and slew limits."""
+        force = _as_vector(force, "pos_fast perpendicular force")
+        limit = float(self.config.pos_fast_max_perp_force_n)
+        magnitude = float(np.linalg.norm(force))
+        magnitude_limited = magnitude > limit
+        if magnitude_limited:
+            force = force * (limit / max(magnitude, 1.0e-12))
+        if previous is None:
+            return force.copy(), magnitude_limited, False
+        previous = _as_vector(previous, "previous pos_fast perpendicular force")
+        maximum_step = float(self.config.pos_fast_max_perp_force_rate_nps) * float(dt)
+        delta = force - previous
+        delta_norm = float(np.linalg.norm(delta))
+        rate_limited = delta_norm > maximum_step
+        if rate_limited:
+            force = previous + delta * (maximum_step / max(delta_norm, 1.0e-12))
+        return force.copy(), magnitude_limited, rate_limited
+
+    def _nominal_link_units_at(self, rotation, acceleration, body_rate,
+                               body_rate_dot, yaw_enabled, matrix, gram,
+                               internal_bias, yaw_moment_bias=None):
+        """Allocate open-loop nominal cable forces and unit directions in ENU."""
+        reference_rotation = _project_so3(rotation)
+        gravity = np.array([0.0, 0.0, self.config.gravity_mps2])
+        force = self.config.payload_mass_kg * (
+            _as_vector(acceleration, "nominal acceleration") + gravity)
+        omega = _as_vector(body_rate, "nominal body rate")
+        alpha = _as_vector(body_rate_dot, "nominal body rate dot")
+        inertia = np.diag(self.config.payload_inertia_kgm2)
+        moment = inertia @ alpha + np.cross(omega, inertia @ omega)
+        if yaw_moment_bias is not None:
+            moment[2] += float(yaw_moment_bias)
+        if not yaw_enabled:
+            moment[2] = 0.0
+        rhs = np.concatenate((reference_rotation.T @ force, moment))
+        body_forces = matrix.T @ np.linalg.solve(gram, rhs) + internal_bias
+        body_forces_3x3 = body_forces.reshape(3, 3).T
+        world_forces = reference_rotation @ body_forces_3x3
+        nominal = np.zeros((3, 3))
+        for index in range(3):
+            nominal[:, index] = _normalize(
+                -world_forces[:, index], [0.0, 0.0, -1.0])
+        return nominal, body_forces_3x3, world_forces, reference_rotation, force
+
+    def _nominal_link_kinematics(self, target, rotation, acceleration,
+                                 body_rate, body_rate_dot, dt,
+                                 matrix=None, gram=None, internal_bias=None,
+                                 bias_rate=None, bias_acceleration=None,
+                                 yaw_moment_bias=0.0, yaw_moment_rate=0.0):
+        """Return smooth open-loop cable directions and tangent derivatives.
+
+        The wrench is built strictly from the open-loop reference trajectory,
+        never from measured payload twist or closed-loop feedback ``q_id``.
+        Prefers exact analytic derivatives when ``jerk`` and ``snap`` are
+        provided, then symmetric open-loop central differences at
+        ``central_diff_dt_s`` when ``nominal_reference_samples`` are provided,
+        and falls back to step-to-step tangent differencing otherwise.
+        """
+        if matrix is None:
+            matrix = self._allocation_matrix_cache
+        if gram is None:
+            gram = matrix @ matrix.T
+        if internal_bias is None:
+            internal_bias = self.equilibrium_bias(rotation)
+        yaw_enabled = bool(target.get("payload_yaw_enabled", True))
+        nominal, body_forces_3x3, world_forces, reference_rotation, force = (
+            self._nominal_link_units_at(
+                target.get("rotation", rotation), acceleration,
+                body_rate, body_rate_dot, yaw_enabled,
+                matrix, gram, internal_bias, yaw_moment_bias))
+        if not self.config.nominal_link_feedforward_enabled:
+            zero = np.zeros_like(nominal)
+            self.previous_nominal_link_units = nominal.copy()
+            self.previous_nominal_link_rates = zero.copy()
+            return nominal, zero, zero, zero, zero
+
+        method = self.config.nominal_link_feedforward_method
+        has_analytic = (
+            method in ("analytic_or_central_diff", "analytic")
+            and target.get("jerk") is not None
+            and target.get("snap") is not None
+        )
+        samples = target.get("nominal_reference_samples")
+        has_central_samples = (
+            method in ("analytic_or_central_diff", "central_diff")
+            and isinstance(samples, dict)
+            and "minus" in samples
+            and "plus" in samples
+            and float(samples.get("dt_s", 0.0)) > 0.0
+        )
+
+        rates = np.zeros_like(nominal)
+        accelerations = np.zeros_like(nominal)
+        if has_analytic:
+            omega = _as_vector(body_rate, "nominal body rate")
+            alpha = _as_vector(body_rate_dot, "nominal body rate dot")
+            jerk = _as_vector(target["jerk"], "nominal jerk")
+            snap = _as_vector(target["snap"], "nominal snap")
+            alpha_dot = _as_vector(
+                target.get("body_rate_ddot", np.zeros(3)), "nominal body rate ddot")
+            alpha_ddot = _as_vector(
+                target.get("body_rate_dddot", np.zeros(3)), "nominal body rate dddot")
+            inertia = np.diag(self.config.payload_inertia_kgm2)
+            force_dot = self.config.payload_mass_kg * jerk
+            force_ddot = self.config.payload_mass_kg * snap
+            f_body = reference_rotation.T @ force
+            omega_hat = _hat(omega)
+            alpha_hat = _hat(alpha)
+            rt_fdot = reference_rotation.T @ force_dot
+            f_body_dot = rt_fdot - omega_hat @ f_body
+            f_body_ddot = (
+                reference_rotation.T @ force_ddot
+                - 2.0 * omega_hat @ rt_fdot
+                + (omega_hat @ omega_hat - alpha_hat) @ f_body
+            )
+            j_omega = inertia @ omega
+            j_alpha = inertia @ alpha
+            j_alpha_dot = inertia @ alpha_dot
+            moment_dot = (
+                j_alpha_dot + np.cross(alpha, j_omega) + np.cross(omega, j_alpha))
+            moment_ddot = (
+                inertia @ alpha_ddot + np.cross(alpha_dot, j_omega)
+                + 2.0 * np.cross(alpha, j_alpha) + np.cross(omega, j_alpha_dot))
+            moment_dot[2] += float(yaw_moment_rate)
+            if not yaw_enabled:
+                moment_dot[2] = 0.0
+                moment_ddot[2] = 0.0
+            b_dot_all = (
+                matrix.T @ np.linalg.solve(gram, np.concatenate((f_body_dot, moment_dot)))
+            ).reshape(3, 3).T
+            b_ddot_all = (
+                matrix.T @ np.linalg.solve(gram, np.concatenate((f_body_ddot, moment_ddot)))
+            ).reshape(3, 3).T
+            if bias_rate is not None:
+                b_dot_all += bias_rate.reshape(3, 3).T
+                b_ddot_all += bias_acceleration.reshape(3, 3).T
+            for index in range(3):
+                b_i = body_forces_3x3[:, index]
+                b_dot_i = b_dot_all[:, index]
+                b_ddot_i = b_ddot_all[:, index]
+                u_i = -world_forces[:, index]
+                radius = float(np.linalg.norm(u_i))
+                if radius < self.config.force_norm_epsilon:
+                    continue
+                q_i = u_i / radius
+                nominal[:, index] = q_i
+                mu_dot_i = reference_rotation @ (b_dot_i + np.cross(omega, b_i))
+                mu_ddot_i = reference_rotation @ (
+                    b_ddot_i + 2.0 * np.cross(omega, b_dot_i)
+                    + np.cross(alpha, b_i) + np.cross(omega, np.cross(omega, b_i)))
+                u_dot_i = -mu_dot_i
+                u_ddot_i = -mu_ddot_i
+                r_dot = float(q_i @ u_dot_i)
+                q_dot_i = (u_dot_i - r_dot * q_i) / radius
+                proj_i = np.eye(3) - np.outer(q_i, q_i)
+                q_ddot_perp_i = proj_i @ (u_ddot_i - 2.0 * r_dot * q_dot_i) / radius
+                rates[:, index] = np.clip(q_dot_i, -5.0, 5.0)
+                accelerations[:, index] = np.clip(q_ddot_perp_i, -30.0, 30.0)
+        elif has_central_samples:
+            h = float(samples["dt_s"])
+            minus = samples["minus"]
+            plus = samples["plus"]
+            def sampled_units(sample, offset):
+                if sample is None:
+                    return None
+                bias = internal_bias
+                if bias_rate is not None:
+                    bias = bias + offset*bias_rate + .5*offset**2*bias_acceleration
+                return self._nominal_link_units_at(
+                    sample["rotation"], sample["acceleration"], sample["body_rate"],
+                    sample["body_rate_dot"], yaw_enabled, matrix, gram, bias,
+                    yaw_moment_bias + offset*yaw_moment_rate)[0]
+
+            q_minus = sampled_units(minus, -h)
+            q_plus = sampled_units(plus, h)
+            q_minus2 = sampled_units(samples.get("minus2"), -2*h)
+            q_plus2 = sampled_units(samples.get("plus2"), 2*h)
+            for index in range(3):
+                q_i = nominal[:, index]
+                proj_i = np.eye(3) - np.outer(q_i, q_i)
+                q_dot_i = proj_i @ ((q_plus[:, index] - q_minus[:, index]) / (2.0 * h))
+                acc_center = proj_i @ (
+                    (q_plus[:, index] - 2.0 * q_i + q_minus[:, index]) / (h * h))
+                q_ddot_perp_i = acc_center
+                if q_minus2 is not None and q_plus2 is not None:
+                    # ENO stencil selection: preserve O(h^2) central difference
+                    # inside smooth segments, while avoiding artificial 1/h
+                    # impulses when straddling a C^2 piecewise-polynomial seam.
+                    acc_bwd = proj_i @ (
+                        (q_i - 2.0 * q_minus[:, index] + q_minus2[:, index]) / (h * h))
+                    acc_fwd = proj_i @ (
+                        (q_plus2[:, index] - 2.0 * q_plus[:, index] + q_i) / (h * h))
+                    n_center = float(np.linalg.norm(acc_center))
+                    n_bwd = float(np.linalg.norm(acc_bwd))
+                    n_fwd = float(np.linalg.norm(acc_fwd))
+                    if n_center > 2.0 * max(n_bwd, n_fwd) + 1.0e-4:
+                        q_ddot_perp_i = acc_fwd if n_fwd <= n_bwd else acc_bwd
+                rates[:, index] = np.clip(q_dot_i, -5.0, 5.0)
+                accelerations[:, index] = np.clip(q_ddot_perp_i, -30.0, 30.0)
+        else:
+            previous = self.previous_nominal_link_units
+            previous_rate = self.previous_nominal_link_rates
+            if previous is not None:
+                step = max(float(dt), self.config.nominal_link_central_diff_dt_s)
+                for index in range(3):
+                    q_i = nominal[:, index]
+                    proj_i = np.eye(3) - np.outer(q_i, q_i)
+                    delta = (q_i - previous[:, index]) / step
+                    rates[:, index] = np.clip(proj_i @ delta, -5.0, 5.0)
+                if previous_rate is not None:
+                    for index in range(3):
+                        q_i = nominal[:, index]
+                        proj_i = np.eye(3) - np.outer(q_i, q_i)
+                        delta = (rates[:, index] - previous_rate[:, index]) / step
+                        accelerations[:, index] = np.clip(proj_i @ delta, -30.0, 30.0)
+
+        omegas = np.column_stack([
+            np.cross(nominal[:, index], rates[:, index]) for index in range(3)])
+        omega_dots = np.column_stack([
+            np.clip(np.cross(nominal[:, index], accelerations[:, index]), -20.0, 20.0)
+            for index in range(3)])
+        self.previous_nominal_link_units = nominal.copy()
+        self.previous_nominal_link_rates = rates.copy()
+        return nominal, rates, omegas, accelerations, omega_dots
 
     def _allocation_matrix(self):
         rho = np.asarray(self.config.attachment_points_m, dtype=float)
@@ -1029,11 +1461,7 @@ class SlungLoadController:
                 self.config.outward_bias_fraction * payload_mass * gravity /
                 math.sqrt(3.0) * radial
             )
-        u, singular, vh = np.linalg.svd(matrix)
-        rank = int(np.sum(singular > self.config.tension_pinv_tolerance))
-        if rank >= matrix.shape[1]:
-            return np.zeros(9)
-        null_basis = vh[rank:, :].T
+        null_basis = self.null_space_potential.N
         # P uses a stacked [mu_1; mu_2; mu_3] vector.  ``desired`` is stored
         # as 3-by-3 columns, so flatten in Fortran order to preserve MATLAB's
         # column-major block layout.
@@ -1049,22 +1477,40 @@ class SlungLoadController:
             bias *= target_rms / rms
         return bias
 
-    def equilibrium_link_units(self, payload_rotation):
+    def equilibrium_link_units(self, payload_rotation, link_lengths=None):
         """Return MATLAB's static-hover desired link directions in world axes."""
         rotation = _project_so3(payload_rotation)
-        matrix = self._allocation_matrix()
+        matrix = self._allocation_matrix_cache
         desired_force = np.array([
             0.0, 0.0,
             self.config.payload_mass_kg * self.config.gravity_mps2,
         ])
         rhs = np.concatenate([rotation.T @ desired_force, np.zeros(3)])
-        gram = matrix @ matrix.T
-        if np.linalg.cond(gram) > 1.0 / self.config.tension_pinv_tolerance:
+        gram = self._allocation_gram
+        if self._allocation_singular:
             raise ValueError("slung-load tension allocation matrix is singular")
-        mu_body = matrix.T @ np.linalg.solve(gram, rhs)
-        mu_body += self._internal_bias(
-            matrix, self.config.payload_mass_kg, self.config.gravity_mps2
-        )
+        allocated_body = matrix.T @ np.linalg.solve(gram, rhs)
+        if self.config.null_space_mode in ("potential_ch7", "potential_repulsive"):
+            lengths = np.asarray(self.config.link_lengths_m if link_lengths is None
+                                 else link_lengths, dtype=float).reshape(3)
+            if (np.array_equal(lengths, self._potential_equilibrium_cache_lengths)
+                    and np.array_equal(rotation, self._potential_equilibrium_cache_rotation)):
+                return self._potential_equilibrium_cache_units.copy()
+            initial = self._internal_bias(
+                matrix, self.config.payload_mass_kg, self.config.gravity_mps2)
+            units, force, residual = self.null_space_potential.equilibrium(
+                allocated_body, initial, rotation, self.config.attachment_points_m, lengths)
+            self._potential_equilibrium_cache_rotation = rotation.copy()
+            self._potential_equilibrium_cache_lengths = lengths.copy()
+            self._potential_equilibrium_cache_units = units.copy()
+            self._potential_equilibrium_cache_force = force
+            self._potential_equilibrium_residual = residual
+            return units
+        if self.config.null_space_mode == "static_radial":
+            mu_body = allocated_body + self._internal_bias(
+                matrix, self.config.payload_mass_kg, self.config.gravity_mps2)
+        else:
+            mu_body = allocated_body
         mu_blocks = mu_body.reshape(3, 3)
         # Rows are stacked vehicle blocks; columns of the controller layout
         # are vehicle force vectors, matching MATLAB reshape(..., 3, n).
@@ -1078,6 +1524,17 @@ class SlungLoadController:
             # therefore has a negative z component.
             directions[:, index] = -mu_world[:, index] / magnitude
         return directions
+
+    def equilibrium_bias(self, rotation):
+        """Use the frozen handoff equilibrium, including during yaw motion."""
+        if self.config.null_space_mode == "static_radial":
+            return self._internal_bias(self._allocation_matrix_cache,
+                                       self.config.payload_mass_kg, self.config.gravity_mps2)
+        if self.config.null_space_mode == "none":
+            return np.zeros(9)
+        if self._potential_equilibrium_cache_force is None:
+            self.equilibrium_link_units(rotation)
+        return self._potential_equilibrium_cache_force.copy()
 
     def _update_attitude_integral(self, rotation, desired_rotation, target, dt,
                                   desired_force, pd_moment, matrix, gram,
@@ -1153,6 +1610,78 @@ class SlungLoadController:
         snapshot["payload_attitude_integral_projection_authority"] = authority[0]
         return snapshot
 
+    def _update_transport_yaw_integral(self, payload_state, target, error_z,
+                                       base_moment_z, dt):
+        """Learn only a bounded beta-mode yaw moment after tension handoff."""
+        cfg = self.config
+        beta_feedback = payload_state.get("feedback_mode") == "velocity_free_beta"
+        yaw_enabled = bool(target.get("payload_yaw_enabled", True))
+        enabled = bool(cfg.transport_yaw_integral_enabled and beta_feedback and yaw_enabled)
+        if not enabled:
+            self._transport_yaw_integral_moment_nm = 0.0
+            self._transport_yaw_integral_tick = None
+            return dict(payload_yaw_integral_active=False,
+                        payload_yaw_integral_error_rad=float(error_z),
+                        payload_yaw_integral_moment_nm=0.0,
+                        payload_yaw_integral_rate_nmps=0.0,
+                        payload_yaw_integral_saturated=False)
+        try:
+            blend = float(target.get("transport_blend", 0.0))
+            weight = float(target.get("payload_yaw_integral_weight", 1.0))
+            weight_rate = float(target.get("payload_yaw_integral_weight_rate_nmps", 0.0))
+            tick = target.get("potential_tick")
+            reused = bool(target.get("payload_control_reused", False))
+            if (not math.isfinite(blend) or not math.isfinite(weight)
+                    or not math.isfinite(weight_rate) or not 0.0 <= weight <= 1.0):
+                raise ValueError("invalid yaw integral gate")
+        except (TypeError, ValueError, OverflowError):
+            blend, weight, weight_rate, tick, reused = 0., 0., 0., None, True
+        if weight <= 1.e-12:
+            self._transport_yaw_integral_moment_nm = 0.0
+            self._transport_yaw_integral_tick = tick
+            return dict(payload_yaw_integral_active=False,
+                        payload_yaw_integral_error_rad=float(error_z),
+                        payload_yaw_integral_moment_nm=0.0,
+                        payload_yaw_integral_rate_nmps=0.0,
+                        payload_yaw_integral_saturated=False)
+        learning = blend >= .99 and not bool(target.get("payload_landing_active", False))
+        duplicate = tick is not None and tick == self._transport_yaw_integral_tick
+        before = self._transport_yaw_integral_moment_nm
+        saturated = False
+        if learning and not reused and not duplicate and math.isfinite(float(dt)) and dt > 1.e-6:
+            step = min(float(dt), .10)
+            change = -cfg.transport_yaw_integral_gain_nm_per_rad_s * float(error_z) * step
+            maximum_change = cfg.transport_yaw_integral_rate_limit_nmps * step
+            change = float(np.clip(change, -maximum_change, maximum_change))
+            candidate = float(np.clip(
+                before + change, -cfg.transport_yaw_integral_limit_nm,
+                cfg.transport_yaw_integral_limit_nm))
+            moment_limit = float(cfg.se3_moment_limit_nm)
+            # Conditional anti-windup at the total SE(3) moment boundary.
+            if (abs(base_moment_z + candidate) > moment_limit
+                    and change * (base_moment_z + candidate) > 0.0):
+                saturated = True
+            else:
+                self._transport_yaw_integral_moment_nm = candidate
+                saturated = abs(candidate) >= cfg.transport_yaw_integral_limit_nm - 1.e-15
+            self._transport_yaw_integral_tick = tick
+        value = weight * self._transport_yaw_integral_moment_nm
+        applied = float(np.clip(base_moment_z + value,
+                                -cfg.se3_moment_limit_nm, cfg.se3_moment_limit_nm)
+                        - base_moment_z)
+        state_rate = ((self._transport_yaw_integral_moment_nm - before)
+                      / max(float(dt), 1.e-6))
+        applied_rate = weight * state_rate + weight_rate * self._transport_yaw_integral_moment_nm
+        if abs(applied-value) > 1.e-15:
+            applied_rate = 0.0
+        return dict(
+            payload_yaw_integral_active=bool(learning),
+            payload_yaw_integral_error_rad=float(error_z),
+            payload_yaw_integral_moment_nm=float(applied),
+            payload_yaw_integral_rate_nmps=float(applied_rate),
+            payload_yaw_integral_saturated=bool(saturated or abs(applied-value) > 1.e-15),
+        )
+
     def compute(self, payload_state, vehicle_states, target, dt):
         """Return per-vehicle force commands or ``None`` for invalid payload state."""
         if not bool(target.get("payload_attitude_integral_enabled", False)):
@@ -1167,13 +1696,27 @@ class SlungLoadController:
             return None
         if not math.isfinite(dt):
             return None
+        potential_dt = target.get("potential_dt_s", dt)
         dt = float(np.clip(dt, 0.001, 0.05))
+        beta_feedback = payload_state.get("feedback_mode") == "velocity_free_beta"
         try:
             p0 = self._state_vector(payload_state, "position")
-            v0 = self._state_vector(payload_state, "velocity", np.zeros(3))
-            a0 = self._state_vector(payload_state, "acceleration", np.zeros(3))
             r0 = _project_so3(payload_state["rotation"])
-            omega0 = self._state_vector(payload_state, "body_rate", np.zeros(3))
+            measured_vehicle_positions = np.array([
+                self._state_vector(vehicle, "position") for vehicle in vehicle_states])
+            beta_body = np.zeros(6)
+            if beta_feedback and (self.config.null_space_mode != "static_radial"
+                                  or payload_state.get("beta_body") is not None):
+                beta_body = np.asarray(payload_state["beta_body"], dtype=float).reshape(6)
+                if not np.all(np.isfinite(beta_body)):
+                    return None
+                omega0 = beta_body[:3]
+                v0 = r0 @ beta_body[3:]
+                a0 = np.zeros(3)
+            else:
+                v0 = self._state_vector(payload_state, "velocity", np.zeros(3))
+                a0 = self._state_vector(payload_state, "acceleration", np.zeros(3))
+                omega0 = self._state_vector(payload_state, "body_rate", np.zeros(3))
             pd = self._state_vector(target, "position")
             vd = self._state_vector(target, "velocity", np.zeros(3))
             ad = self._state_vector(target, "acceleration", np.zeros(3))
@@ -1189,8 +1732,13 @@ class SlungLoadController:
         e_r = 0.5 * _vee(rd.T @ r0 - r0.T @ rd)
         e_omega = omega0 - r0.T @ rd @ omegad
         inertia = np.diag(self.config.payload_inertia_kgm2)
-        beta_feedback = payload_state.get("feedback_mode") == "velocity_free_beta"
         se3_diagnostics = {}
+        yaw_integral_diagnostics = dict(
+            payload_yaw_integral_active=False,
+            payload_yaw_integral_error_rad=float(e_r[2]),
+            payload_yaw_integral_moment_nm=0.0,
+            payload_yaw_integral_rate_nmps=0.0,
+            payload_yaw_integral_saturated=False)
         if beta_feedback:
             self.position_integral[:] = 0.0
             se3_wrench = self._velocity_free_wrench(
@@ -1198,6 +1746,13 @@ class SlungLoadController:
             if se3_wrench is None:
                 return None
             desired_force, desired_moment, se3_diagnostics = se3_wrench
+            yaw_integral_diagnostics = self._update_transport_yaw_integral(
+                payload_state, target, e_r[2], desired_moment[2], dt)
+            desired_moment[2] += yaw_integral_diagnostics[
+                "payload_yaw_integral_moment_nm"]
+            desired_moment[2] = float(np.clip(
+                desired_moment[2], -self.config.se3_moment_limit_nm,
+                self.config.se3_moment_limit_nm))
             # Fd/m0 is the requested (a0 + g e3) term used by the MATLAB
             # cable-force construction, expressed in ROS z-up coordinates.
             desired_load_acceleration = desired_force / self.config.payload_mass_kg - gravity
@@ -1230,25 +1785,54 @@ class SlungLoadController:
             )
             if not bool(target.get("payload_yaw_enabled", True)):
                 desired_moment[2] = 0.0
-        matrix = self._allocation_matrix()
-        gram = matrix @ matrix.T
-        if np.linalg.cond(gram) > 1.0 / self.config.tension_pinv_tolerance:
+            yaw_integral_diagnostics = self._update_transport_yaw_integral(
+                payload_state, target, e_r[2], desired_moment[2], dt)
+            desired_moment[2] = float(np.clip(
+                desired_moment[2] + yaw_integral_diagnostics[
+                    "payload_yaw_integral_moment_nm"],
+                -self.config.se3_moment_limit_nm,
+                self.config.se3_moment_limit_nm))
+        matrix = self._allocation_matrix_cache
+        gram = self._allocation_gram
+        if self._allocation_singular:
             raise ValueError("slung-load tension allocation matrix is singular")
-        internal_bias = self._internal_bias(
-            matrix, self.config.payload_mass_kg, self.config.gravity_mps2
-        )
+        potential = self.null_space_potential
+        if self.config.null_space_mode in ("potential_ch7", "potential_repulsive"):
+            null_space_diagnostics = potential.update(
+                potential.target(measured_vehicle_positions, r0), potential_dt,
+                reused=bool(target.get("payload_control_reused", False)),
+                tick=target.get("potential_tick"))
+        else:
+            bias = (self._internal_bias(matrix, self.config.payload_mass_kg,
+                                       self.config.gravity_mps2)
+                    if self.config.null_space_mode == "static_radial" else np.zeros(9))
+            potential.last_pair_distances = pair_distances(measured_vehicle_positions)
+            potential.force = potential.last_target = bias
+            null_space_diagnostics = potential.snapshot()
+        internal_bias = null_space_diagnostics["null_space_force_body"]
 
         link_units = np.zeros((3, 3))
         link_rates = np.zeros((3, 3))
+        reference_cascade = self.config.transport_force_mode == "reference_cascade"
+        beta_kinematics = beta_feedback and not reference_cascade
+        omega_for_ai = (beta_body[:3] if beta_kinematics else omega0)
         for index, vehicle in enumerate(vehicle_states):
-            pv = self._state_vector(vehicle, "position")
+            pv = measured_vehicle_positions[index]
             vv = self._state_vector(vehicle, "velocity", vehicle.get("control_velocity", np.zeros(3)))
             rho_world = r0 @ self.config.attachment_points_m[:, index]
             attachment = p0 + rho_world
             relative = attachment - pv
             link_units[:, index] = _normalize(relative, [0.0, 0.0, -1.0])
-            payload_omega_world = r0 @ omega0
-            relative_velocity = v0 + np.cross(payload_omega_world, rho_world) - vv
+            payload_omega_world = r0 @ omega_for_ai
+            if beta_kinematics:
+                # beta is the pose-only auxiliary twist.  It is the permitted
+                # velocity reference in velocity-free mode, never mocap twist.
+                beta_omega_world = r0 @ beta_body[:3]
+                vehicle_attachment_velocity = r0 @ beta_body[3:] + np.cross(
+                    beta_omega_world, rho_world)
+            else:
+                vehicle_attachment_velocity = v0 + np.cross(payload_omega_world, rho_world)
+            relative_velocity = vehicle_attachment_velocity - vv
             link_rates[:, index] = (
                 (np.eye(3) - np.outer(link_units[:, index], link_units[:, index]))
                 @ relative_velocity / max(float(np.linalg.norm(relative)), 1.0e-6)
@@ -1275,77 +1859,163 @@ class SlungLoadController:
         previous_perpendicular_forces = getattr(self, "previous_perpendicular_forces", None)
         if previous_perpendicular_forces is None:
             previous_perpendicular_forces = [None, None, None]
+        previous_pos_fast_forces = getattr(self, "previous_pos_fast_forces", None)
+        if previous_pos_fast_forces is None:
+            previous_pos_fast_forces = [None, None, None]
         # Establish link-direction correction continuously with TAUT_RAMP.
         # Full-strength correction at handoff can pull an aircraft inward when
         # its measured cable direction still differs from static allocation.
         link_gain_scale = float(np.clip(target.get("link_gain_scale", 1.0), 0.0, 1.0))
-        reference_cascade = self.config.transport_force_mode == "reference_cascade"
+        pos_fast = self.config.transport_force_mode == "pos_fast"
         if reference_cascade:
             # Aircraft position hold supplies cable-motion damping in this
             # cascade.  Keep load feedback in tension allocation, and support
             # aircraft inertia from the desired attachment motion only.
             link_gain_scale = 0.0
+        (nominal_units, nominal_rates, nominal_omegas,
+         nominal_accelerations, nominal_omega_dots) = (
+            self._nominal_link_kinematics(
+                target, rd, ad, omegad, omegadd, dt,
+                matrix=matrix, gram=gram, internal_bias=internal_bias,
+                bias_rate=null_space_diagnostics["null_space_rate_body"],
+                bias_acceleration=null_space_diagnostics["null_space_acceleration_body"],
+                yaw_moment_bias=yaw_integral_diagnostics.get(
+                    "payload_yaw_integral_moment_nm", 0.0),
+                yaw_moment_rate=yaw_integral_diagnostics.get(
+                    "payload_yaw_integral_rate_nmps", 0.0)))
         for index, vehicle in enumerate(vehicle_states):
+            pv = measured_vehicle_positions[index]
+            vv = self._state_vector(
+                vehicle, "velocity", vehicle.get("control_velocity", np.zeros(3)))
             q = link_units[:, index]
             qdot = link_rates[:, index]
             omega_link = np.cross(q, qdot)
             rho = self.config.attachment_points_m[:, index]
-            if reference_cascade:
+            rho_world = r0 @ rho
+            attachment = p0 + rho_world
+            if reference_cascade or (pos_fast and not self.config.pos_fast_use_se3_ai):
                 ai = (
                     ad + gravity
                     + rd @ (_hat(omegad) @ (_hat(omegad) @ rho))
                     - rd @ _hat(rho) @ omegadd
                 )
             else:
-                ai = (
-                    desired_load_acceleration + gravity
-                    + r0 @ (_hat(omega0) @ (_hat(omega0) @ rho))
-                    - r0 @ _hat(rho) @ omega0_dot_cmd
-                )
+                if self.config.use_closed_loop_angular_accel_in_ai:
+                    ai = (
+                        desired_load_acceleration + gravity
+                        + r0 @ (_hat(omega_for_ai) @ (_hat(omega_for_ai) @ rho))
+                        - r0 @ _hat(rho) @ omega0_dot_cmd
+                    )
+                else:
+                    # Retain closed-loop translational Fd/m0 authority, while
+                    # using open-loop reference angular kinematics so payload
+                    # roll/yaw swings cannot inject 2x-harmonic centripetal
+                    # pulses or closed-loop J0^-1*Md spikes into aircraft tilt.
+                    ai = (
+                        desired_load_acceleration + gravity
+                        + rd @ (_hat(omegad) @ (_hat(omegad) @ rho))
+                        - rd @ _hat(rho) @ omegadd
+                    )
             mu_id = mu_desired[:, index]
             signed_tension = -float(q @ mu_id)
             allocated_qid = _normalize(-mu_id, self.previous_link_units[:, index])
-            if signed_tension <= 0.0:
-                # A cable can pull but cannot push. Hold its measured direction
-                # when the unconstrained wrench allocation asks for compression.
-                qid = q.copy()
-            else:
-                qid = allocated_qid
             desired_tension = max(signed_tension, 0.0)
             mu_i = -desired_tension * q
+            q_nom = nominal_units[:, index]
+            q_nom_dot = nominal_rates[:, index]
+            q_nom_omega = nominal_omegas[:, index]
+            q_nom_ddot_perp = nominal_accelerations[:, index]
+            nominal_omega_dot = nominal_omega_dots[:, index]
+            qid = self._condition_desired_link_direction(
+                allocated_qid, q, q_nom, signed_tension, dt, index)
             eq = np.cross(qid, q)
             self.link_integrals[:, index] = np.clip(
                 self.link_integrals[:, index] + dt * eq,
                 -self.config.link_integral_limit,
                 self.config.link_integral_limit,
             )
-            correction = (
-                -link_gain_scale * self.config.link_kq * eq
-                -link_gain_scale * self.config.link_komega * omega_link
-                -link_gain_scale * self.config.link_integral_gain * self.link_integrals[:, index]
-            )
             q_hat_sq = _hat(q) @ _hat(q)
-            u_parallel = (
-                mu_i
-                + vehicle.get("mass", 0.043) * self.config.link_lengths_m[index]
-                * float(omega_link @ omega_link) * q
-                + vehicle.get("mass", 0.043) * q * float(q @ ai)
+            e_omega_link = omega_link + q_hat_sq @ q_nom_omega
+            correction = -link_gain_scale * (
+                self.config.link_kq * eq
+                + self.config.link_komega * e_omega_link
+                + self.config.link_integral_gain * self.link_integrals[:, index]
+                + float(q @ q_nom_omega) * q_nom_dot
+                + q_hat_sq @ nominal_omega_dot
             )
-            raw_link_force = (
-                vehicle.get("mass", 0.043) * self.config.link_lengths_m[index]
-                * np.cross(q, correction)
-            )
-            link_force, _ = self._limit_link_force(
-                raw_link_force, previous_perpendicular_forces[index], dt
-            )
-            correction_norm = float(np.linalg.norm(raw_link_force))
+            mass = float(vehicle.get("mass", 0.043))
+            length = float(self.config.link_lengths_m[index])
             correction_limit = float(self.config.link_force_correction_limit_n)
-            bounded_correction = raw_link_force * min(
-                1.0, correction_limit / max(correction_norm, 1.0e-12)
-            )
-            kinematic_force = -vehicle.get("mass", 0.043) * q_hat_sq @ ai
-            u_perp = link_force + kinematic_force
-            total_force = u_parallel + u_perp
+            if pos_fast:
+                # Dynamic cable-anchor mode: base force carries tension,
+                # centripetal support, and attachment acceleration; feedback
+                # closes on the measured attachment plus desired cable axis.
+                if self.config.pos_fast_use_beta_vel:
+                    if beta_feedback:
+                        va_i = r0 @ beta_body[3:] + np.cross(r0 @ beta_body[:3], rho_world)
+                    else:
+                        va_i = v0 + np.cross(payload_omega_world, rho_world)
+                else:
+                    va_i = vd + np.cross(rd @ omegad, rd @ rho)
+                p_hold = attachment - length * qid
+                v_hold = va_i - length * q_nom_dot
+                ep_i = pv - p_hold
+                ev_i = vv - v_hold
+                projection = np.eye(3) - np.outer(q, q)
+                position_force_raw = -mass * (
+                    self.config.pos_fast_kp * ep_i + self.config.pos_fast_kv * ev_i)
+                if self.config.pos_fast_perp_only:
+                    position_force = link_gain_scale * (projection @ position_force_raw)
+                    formation_force = (
+                        link_gain_scale * (-mass * length * (projection @ q_nom_ddot_perp))
+                        if self.config.pos_fast_use_formation_ff else np.zeros(3)
+                    )
+                else:
+                    position_force = link_gain_scale * position_force_raw
+                    formation_force = (
+                        link_gain_scale * (-mass * length * q_nom_ddot_perp)
+                        if self.config.pos_fast_use_formation_ff else np.zeros(3)
+                    )
+                raw_pos_fast_force = position_force + formation_force
+                pos_fast_force, pos_fast_mag_limited, pos_fast_rate_limited = (
+                    self._limit_pos_fast_force(
+                        raw_pos_fast_force,
+                        (None if previous_pos_fast_forces is None
+                         else previous_pos_fast_forces[index]), dt))
+                u_parallel = (
+                    mu_i + mass * length * float(omega_link @ omega_link) * q
+                    + mass * q * float(q @ ai))
+                kinematic_force = -mass * q_hat_sq @ ai
+                u_perp = pos_fast_force + kinematic_force
+                total_force = u_parallel + u_perp
+                raw_link_force = np.zeros(3)
+                link_force = np.zeros(3)
+                correction_norm = 0.0
+                bounded_correction = np.zeros(3)
+            else:
+                va_i = (v0 + np.cross(payload_omega_world, rho_world)
+                        if not beta_feedback else
+                        r0 @ beta_body[3:] + np.cross(r0 @ beta_body[:3], rho_world))
+                p_hold = attachment - length * qid
+                v_hold = va_i - length * q_nom_dot
+                ep_i = pv - p_hold
+                ev_i = vv - v_hold
+                u_parallel = (
+                    mu_i + mass * length * float(omega_link @ omega_link) * q
+                    + mass * q * float(q @ ai))
+                raw_link_force = mass * length * np.cross(q, correction)
+                link_force, _ = self._limit_link_force(
+                    raw_link_force, previous_perpendicular_forces[index], dt)
+                correction_norm = float(np.linalg.norm(raw_link_force))
+                bounded_correction = raw_link_force * min(
+                    1.0, correction_limit / max(correction_norm, 1.0e-12))
+                kinematic_force = -mass * q_hat_sq @ ai
+                u_perp = link_force + kinematic_force
+                total_force = u_parallel + u_perp
+                raw_pos_fast_force = np.zeros(3)
+                pos_fast_force = np.zeros(3)
+                pos_fast_mag_limited = False
+                pos_fast_rate_limited = False
             outputs.append({
                 "force": total_force,
                 "force_dot": np.zeros(3),
@@ -1368,12 +2038,30 @@ class SlungLoadController:
                 "desired_tension": desired_tension,
                 "desired_tension_signed": signed_tension,
                 "desired_tension_vector": mu_id.copy(),
+                "nominal_link_direction": q_nom.copy(),
+                "nominal_link_rate": q_nom_dot.copy(),
+                "nominal_link_omega": q_nom_omega.copy(),
+                "nominal_link_acceleration_perp": q_nom_ddot_perp.copy(),
+                "nominal_link_omega_dot": nominal_omega_dot.copy(),
+                "attachment_velocity_beta": va_i.copy(),
+                "pos_fast_position_hold": p_hold.copy(),
+                "pos_fast_velocity_hold": v_hold.copy(),
+                "pos_fast_position_error": ep_i.copy(),
+                "pos_fast_velocity_error": ev_i.copy(),
+                "pos_fast_perp_force_raw": (
+                    raw_pos_fast_force.copy() if pos_fast else np.zeros(3)),
+                "pos_fast_perp_force": pos_fast_force.copy(),
+                "pos_fast_force_magnitude_limited": bool(pos_fast_mag_limited),
+                "pos_fast_force_rate_limited": bool(pos_fast_rate_limited),
             })
         vehicle_forces = np.asarray([output["force"] for output in outputs], dtype=float)
         # The rate limiter applies only to cable-direction correction. Keep
         # kinematic compensation out of its history, including on short ticks.
         self.previous_perpendicular_forces = [
             output["link_force"].copy() for output in outputs
+        ]
+        self.previous_pos_fast_forces = [
+            output["pos_fast_perp_force"].copy() for output in outputs
         ]
         if self.previous_vehicle_forces is None:
             vehicle_force_dots = np.zeros_like(vehicle_forces)
@@ -1392,6 +2080,8 @@ class SlungLoadController:
         return {
             **attitude_integral,
             **se3_diagnostics,
+            **yaw_integral_diagnostics,
+            **null_space_diagnostics,
             "force_mode": self.config.transport_force_mode,
             "vehicles": outputs,
             "payload_position_error": ep,

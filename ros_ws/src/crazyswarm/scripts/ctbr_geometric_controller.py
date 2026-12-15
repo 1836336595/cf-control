@@ -158,6 +158,7 @@ class GeometricCtbrController(IndependentVehicleController, TransportVehicleCont
         if independent_mode or not transport_mode or self.config.transport_attitude_mode != "feedforward_pi":
             self.reset_transport_attitude_integral()
         native_transport_pid = (transport_mode and not independent_mode and
+            not bool(target.get("disable_static_transport_feedback", False)) and
             target.get("transport_feedback_controller", "differential_integral") == "native_position_pid")
         if not native_transport_pid:
             self.reset_transport_position_pid()
@@ -202,12 +203,16 @@ class GeometricCtbrController(IndependentVehicleController, TransportVehicleCont
         independent_position_gain, independent_velocity_gain, independent_integral_gain = (
             self._independent_gains(target, landing_vertical_integral=landing_vertical_integral))
         raw_desired_force = None
+        independent_repulsion_diagnostics = {}
         if independent_mode:
             raw_desired_force = self._independent_force(
                 state, target, dt, derivatives_ready, position_error, velocity_error,
                 target_acceleration, independent_position_gain, independent_velocity_gain,
                 independent_integral_gain, prelift_vertical_integral,
-                landing_vertical_integral, vertical_integral_active)
+                landing_vertical_integral, vertical_integral_active,
+                peer_positions=target.get("independent_peer_positions"))
+            independent_repulsion_diagnostics = dict(
+                self._last_independent_repulsion_diagnostics)
             transport_blend = 0.0
         force = self._compose_vehicle_force(
             state, target, dt, derivatives_ready,
@@ -396,6 +401,7 @@ class GeometricCtbrController(IndependentVehicleController, TransportVehicleCont
             "position_integral": self.position_integral.copy(),
             "transport_mode": transport_mode,
             "independent_mode": independent_mode,
+            **independent_repulsion_diagnostics,
             "transport_feedback_controller": target.get(
                 "transport_feedback_controller", "differential_integral"),
             "force_limit_active": force_limit_active,

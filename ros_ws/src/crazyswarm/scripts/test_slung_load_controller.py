@@ -526,7 +526,7 @@ def test_real_payload_takeoff_hover_height_is_above_low_slack_stage():
         payload = yaml.safe_load(stream)["slung_payload"]
     assert math.isclose(payload["independent_hover_height_m"], 0.50, abs_tol=1e-12)
     assert math.isclose(payload["prelift_clearance_m"], 0.20, abs_tol=1e-12)
-    assert math.isclose(payload["prelift_confirm_s"], 0.50, abs_tol=1e-12)
+    assert math.isclose(payload["prelift_confirm_s"], 2.00, abs_tol=1e-12)
     assert payload["independent_hover_height_m"] < payload["link_length_m"]
     link_lengths = np.asarray(payload["link_lengths_m"], dtype=float)
     assert link_lengths.shape == (3,)

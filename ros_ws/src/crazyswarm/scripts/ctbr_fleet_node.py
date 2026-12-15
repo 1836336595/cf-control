@@ -13,6 +13,7 @@ from ctbr_payload_state import PayloadStateMixin
 from ctbr_payload_takeup import PayloadTakeupMixin
 from ctbr_vehicle_node import CtbrControllerNode
 from slung_load_controller import ordered_vehicle_ids
+from slung_potential_avoidance import distance_fields, pair_distances
 from vehicle_config import select_vehicle_entries
 from vehicle_config import validate_vehicle_entries
 import math
@@ -24,7 +25,8 @@ import time
 class MultiCtbrControllerNode(PayloadParametersMixin, PayloadStateMixin, PayloadTakeupMixin, PayloadReferenceMixin, PayloadControlMixin, PayloadMissionMixin):
     """Shared radio, synchronized ticks and fleet-wide preflight/recovery."""
 
-    def __init__(self):
+    def __init__(self, *, offline_replay=False):
+        self.offline_replay = offline_replay
         entries = rospy.get_param("/crazyflies", [])
         requested_id = rospy.get_param("~cf_id", None)
         try:
@@ -360,7 +362,8 @@ class MultiCtbrControllerNode(PayloadParametersMixin, PayloadStateMixin, Payload
             self.previous_fleet_cycle_started_time = now
 
     def _run_fleet_tick(self, _event, now):
-        self.payload_control_dt = float(np.clip(now - self.last_tick, 0.001, 0.05))
+        self.payload_elapsed_s = now - self.last_tick
+        self.payload_control_dt = float(np.clip(self.payload_elapsed_s, 0.001, 0.05))
         self.last_tick = now
         if self.transport_mode == "slung_load":
             self._update_payload_ground_reference(now)
@@ -559,6 +562,25 @@ class MultiCtbrControllerNode(PayloadParametersMixin, PayloadStateMixin, Payload
         # from the future merely because an earlier callback spent time
         # publishing a growing Path message.
         vehicle_control_now = max(float(now), float(time.monotonic()))
+        # Snapshot once before callbacks can advance individual aircraft phases.
+        airborne_peer_positions = {}
+        pair_fields = {}
+        if self.transport_mode == "slung_load" and not transport_overrides:
+            positions = []
+            for peer in self.vehicles:
+                with peer.lock:
+                    state = peer.latest_state
+                phase = peer.trajectory.phase if peer.trajectory is not None else ""
+                if state is None or not state.get("valid") or not peer._state_ready(now):
+                    continue
+                position = np.asarray(state["position"], dtype=float).copy()
+                positions.append(position)
+                if (phase in ("takeoff", "height_correction") or id(peer) in takeup_overrides
+                        or (self.payload_validation_landing_stage == "vehicle_descent"
+                            and phase in ("landing", "landing_settle"))):
+                    airborne_peer_positions[id(peer)] = position
+            if len(positions) == 3:
+                pair_fields = distance_fields(pair_distances(positions))
         with self.payload_lock:
             payload_source_diagnostics = deepcopy(self.latest_payload_state)
         for vehicle_index, vehicle in enumerate(self.vehicles):
@@ -588,6 +610,15 @@ class MultiCtbrControllerNode(PayloadParametersMixin, PayloadStateMixin, Payload
                 target_override["landing_vertical_integral_active"] = True
             if self.transport_mode == "slung_load":
                 target_override = dict(target_override or {})
+                target_override.update(pair_fields)
+                if (id(vehicle) in airborne_peer_positions and not self.payload_transport_active
+                        and self.payload_independent_potential_avoidance["enabled"]
+                        and not self.global_abort_reason and not emergency_override):
+                    target_override.update(
+                        independent_potential_avoidance=self.payload_independent_potential_avoidance,
+                        independent_own_position=airborne_peer_positions[id(vehicle)],
+                        independent_peer_positions=[p for key, p in airborne_peer_positions.items()
+                                                    if key != id(vehicle)])
                 # Apply after cached overrides are selected, so a lowering
                 # feedback gap keeps the same configured feedforward budget.
                 target_override.update(self.payload_landing_feedforward_parameters)

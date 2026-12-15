@@ -16,25 +16,36 @@ slung_payload:
   target_payload_height_m: 0.60
   # 吊运轨迹由负载参考统一驱动；ctbr_controller.yaml 的普通飞机轨迹保持 hover。
   trajectory:
-    mode: figure_eight           # hover / circle / figure_eight / attitude_cone
+    mode: figure_eight    # hover / circle / figure_eight / attitude_cone
+    # figure_eight 使用 MATLAB 正弦双纽线。circle 使用 radius_m/speed_mps。
+    figure_eight_style: matlab_sine
+    figure_eight_amplitude_x_m: 1.20
+    figure_eight_amplitude_y_m: 1.20
+    # 两个频率之比决定形状。周期数和有效运动时间决定实际速度。
+    # 当前等效 40 s / 圈，相对原 40 s / 两圈速度减半，峰值约 0.4215 m/s。
+    figure_eight_omega_x_radps: 0.15707963267948966
+    figure_eight_omega_y_radps: 0.3141592653589793
+    figure_eight_cruise_duration_s: 45.0  # 含首尾各 5 s 变速，等效匀速 40 s。
+    figure_eight_blend_time_s: 5.0      # 调节相位速度，最终停在交点。
+    figure_eight_lock_yaw: true
     radius_m: 0.50
     center_xy: [0.0, 0.0]        # 圆锥模式为固定质心 XY；八字模式为交点。
     # circle 模式时本项表示单圆圆心；注释掉本项则恢复单圆的自动圆心。
     # 不填写 null；省略 center_xy 时，八字交点为原悬停目标 XY。
-    speed_mps: 0.10              # 仅单圆/八字使用，最高线速度，m/s。
+    speed_mps: 0.10              # 仅单圆使用，最高线速度，m/s。
     direction: ccw               # 圆锥倾斜方向从上向下看逆时针；八字右圆 ccw、左圆 cw。
-    revolutions: 2.0             # 圆周圈数、完整八字次数或圆锥扫描圈数；八字和圆锥取正整数。
-    ramp_s: 5.0                  # 平面轨迹起停与中途姿态制动时间；圆锥进出用 cone_transition_s。
+    revolutions: 1.0             # MATLAB 八字一个完整周期（左右两个叶瓣）。
+    ramp_s: 5.0                  # 圆周 ramp；MATLAB 八字使用 figure_eight_blend_time_s。
     settle_s: 3.0                # 抬升/姿态参考完成后额外保持时间，不代表实测姿态已收敛。
     cone_half_angle_deg: 15.0    # 自身 +Z 与世界 +Z 的固定夹角；仅 attitude_cone 使用。
-    cone_period_s: 30.0          # 每圈各自平滑起停，当前两圈共 60 s；保持质心不动。
+    cone_period_s: 30.0          # 每圈各自平滑起停；保持质心不动。
     cone_transition_s: 5.0       # 扫描前倾斜、扫描后回水平的时间，各自 5 s。
-  # circle：负载自身 +X 指向圆心；figure_eight：+X 沿运行切线。roll/pitch 参考保持 0。
+  # circle：负载自身 +X 指向圆心；MATLAB figure_eight：yaw 锁定为 0，roll/pitch 保持 0。
   # circle / figure_eight / attitude_cone：最后一帧轨迹参考发出后自动协同放载。
   # 改速度或圈数时无需调整下面两项；离线 time_limit_s 仍须容纳整次仿真。
-  # 以下两项仅控制 hover 的计划放载。从 TAUT_RAMP 起计时，60 s 包含 5 s 张力建立和 12 s 抬升。
+  # 以下两项仅控制 hover 的计划放载。从 TAUT_RAMP 起计时，40 s 包含 5 s 张力建立和 12 s 抬升。
   flight_validation_enabled: true
-  flight_validation_transport_s: 60.0
+  flight_validation_transport_s: 40.0
   # 独立的负载下降限幅；时间按实际下降距离自适应，不再取 4 s × 0.55。
   landing_payload_max_speed_mps: 0.12
   landing_payload_max_acceleration_mps2: 0.15
@@ -62,9 +73,8 @@ slung_payload:
   landing_touchdown_height_span_m: 0.012
   landing_touchdown_timeout_s: 4.0 # 下降参考完成后的确认期限；超时不是确认接地。
   density_kg_m3: 0.0                # 0 表示使用 mass_kg，不按密度派生质量。
-  # 依据 2026-10-01 CSV 的早期稳定运输段拟合，顺序为 [CF3, CF4, CF5]，m。
-  # CSV 未记录负载姿态，因此这是几何拟合值；重新测量绳长时应优先采用实测值。
-  link_lengths_m: [0.865, 0.863, 0.860] # [0.699, 0.699, 0.674] / [0.830, 0.830, 0.830]
+  # 依据 2026-12-14 两次稳态实飞（211515 / 211929）精确端点距离统计，顺序为 [CF3, CF4, CF5]，m。
+  link_lengths_m: [0.859, 0.862, 0.860] # 历史拟合值 [0.865, 0.863, 0.860]
   # 调平后仅统计/打印有效端点距离，供换绳后核对；不自动改控制参数。
   link_length_report_enabled: true
   link_length_report_window_s: 3.0
@@ -102,6 +112,10 @@ slung_payload:
   velocity_free_kxtilde: 16.0
   # 默认力限幅按 MATLAB 的 2 * 所有飞机最大推力预算派生；需要时可显式覆盖。
   # velocity_free_force_limit_n: 7.060788
+  # 23 g 轻载张力预算力矩上限：CF4/CF5 滚转单边竖直张力清零阈值为 0.0564*0.060 = 0.00338 N·m。
+  # 设为 0.0025 N·m（约留出 >25% 正张力裕度，仍可提供 ~75 rad/s^2 角加速度），
+  # 防止外环滚转力矩把单根绳张力压到 0 以下并激发 q_id 奇异/2 Hz 正反馈。
+  velocity_free_moment_limit_nm: 0.0025
   # 以下五个残差增益仅 pose_observer 使用；velocity_free_beta 使用上面两个 kappa。
   observer_position_gain: 0.35       # 位置残差修正比例，alpha。
   observer_velocity_gain: 0.20       # 与稳定 Udaan 仿真一致，速度残差修正比例，beta。
@@ -143,14 +157,83 @@ slung_payload:
   prelift_independent_position_gain_scale: [4.0, 4.0, 1.0] # 预抬期间加强 XY PID，防止绳张力把飞机拉向负载中心。
   prelift_independent_velocity_gain_scale: [2.0, 2.0, 1.0]
   prelift_max_tilt_deg: 12.0        # 仅预抬 XY 抗绳向内拉，普通/协同阶段仍使用各自倾角限制。
-  prelift_confirm_s: 0.50           # 离地间隙和低竖直速度连续满足的确认时间，s。
+  prelift_confirm_s: 2.00           # 离地间隙和低竖直速度连续满足的确认时间，s。
   prelift_vertical_velocity_tolerance_mps: 0.05 # 允许切换协同控制的负载竖直速度，m/s。
   takeup_diagnostic_interval_s: 1.0 # TAKEUP 未接管时终端诊断输出周期，s。
   activation_hold_s: 0.30            # 绳长确认后负载状态连续有效的接管等待时间，s。
   tension_ramp_s: 5.0                # MATLAB TAUT_RAMP 张力建立时间，s。
-  # 接管后使用几何参考串级：负载张力分配 + 三机位置保持。
-  # coupled 为原绳向反馈/期望负载加速度补偿方法，保留用于离线对照。
-  transport_force_mode: reference_cascade
+  # 运输下游模式三选一（单行切换）：
+  #   - reference_cascade : 历史已验收实飞基线（默认）
+  #   - coupled           : 阶段 1，原版 Lee S^2 垂绳几何控制器 + 开环名义绳向导数前馈
+  #   - pos_fast          : 阶段 2，垂绳投影动态位置保持应急备选（切空间与 coupled 代数等价）
+  transport_force_mode: pos_fast
+  # 绷紧协同段零空间内力。恢复静态基线时同时关闭下方独立段开关。
+  # 离线 ±0.05 N 挤压仍触发间距保护，默认保留 static_radial。
+  # potential_ch7 双边对数势，potential_repulsive 单侧排斥，none 仅用于离线对照。
+  null_space_mode: potential_ch7
+  potential_avoidance:
+    r_min_m: 0.22                # 势函数下界，独立于 0.30 m 机距保护。
+    r_max_m: 0.98                # 双边势上界，成对作用力在 0.60 m 为零。
+    r_act_m: 0.55                # 单侧势激活距离，m。
+    gain_nm: 0.007               # 双边势增益，N·m。
+    repulsive_gain: 0.0003       # 单侧势增益。
+    tau_null_s: 0.25             # 二阶滤波时间常数，s。
+    zeta_null: 1.0               # 解析递推要求临界阻尼。
+    max_null_rms_n: 0.070        # 三机内力均方根软限幅，N。
+    barrier_epsilon_m: 0.005     # 壁垒分母下限，m。
+    max_filter_dt_s: 0.10        # 单次递推最大步长，s。
+    sync_potential_to_hold_reference: true  # 仅 reference_cascade 需要同步构型参考。
+  # 松弛起飞/收绳/放载独立下降阶段的单侧 C2 排斥势。
+  independent_potential_avoidance:
+    enabled: true
+    r_min_m: 0.20
+    r_act_m: 0.34                # 至少比平衡最小机距低 0.05 m。
+    gain: 0.001
+    max_accel_mps2: 1.2
+    barrier_epsilon_m: 0.005
+  # 名义绳向导数由轨迹参考及已滤波的零空间内力计算，不读取负载测速，也不对闭环 q_id 求导。
+  nominal_link_feedforward:
+    enabled: true
+    method: analytic_or_central_diff
+    central_diff_dt_s: 0.001
+  # 公共：接管期垂绳增益斜坡（tension_ramp 期间随 transport_blend 从 0 -> 1）。
+  link_gain_ramp:
+    scale_with_transport_blend: true
+  # 公共：期望绳向 q_id 物理保护与防颤振平滑（同时保护 coupled 与 pos_fast）。
+  # - max_deviation_deg : 相对开环名义绳向 q_nom 的平滑测地锥角上限，防止低张力时 q_id 横甩/指向上方。
+  # - tension_blend_n   : 低张力区 [0, T_blend] 上用 C^1 smoothstep 连续过渡到实测 q，消除 35 Hz 方波颤振。
+  # - filter_tau_s      : 仅对闭环偏差 (q_id - q_nom) 做一阶低通，开环轨迹前馈零相位滞后，抑制 70 Hz 动捕噪声经 log_difference 放大。
+  qid_conditioning:
+    max_deviation_deg: 20.0
+    tension_blend_n: 0.025
+    filter_tau_s: 0.035
+  # 阶段 1：原版几何控制器（coupled）—— 已针对 23 g 负载 / 0.863 m 绳 / 70 Hz / 50 ms 电机整定。
+  # 说明：23 g 轻载下闭环 J0^-1*Md 进入 a_i 会与电机/通信滞后激发 3.3 Hz 俯仰正反馈，
+  #       故真机关闭 use_closed_loop_angular_accel_in_ai（改用开环参考角加速度，保留平移 Fd/m0）。
+  #       首飞保守起步 6.0 / 4.0（双倍延迟 + 0.003 rad 姿态噪声下速率饱和仍为 0.00%）；
+  #       悬停验证稳定后可逐步微调至 8.0 / 5.0。
+  coupled_link_controller:
+    kq: 6.0
+    komega: 4.0
+    kq_integral: 0.0
+    max_link_force_n: 0.40
+    max_link_force_rate_nps: 20.0
+    use_closed_loop_angular_accel_in_ai: false
+    disable_static_vehicle_pid: true
+    keep_support_trim: true
+  # 阶段 2：pos_fast 应急切换模式 —— 与 coupled 等效增益口径一致，改上面一行即可切换。
+  pos_fast_controller:
+    kp: [6.0, 6.0, 6.0]
+    kv: [4.0, 4.0, 4.0]
+    perp_only: true
+    use_se3_ai: true
+    use_closed_loop_angular_accel_in_ai: false
+    use_beta_vel: true
+    use_formation_ff: true
+    max_perp_force_n: 0.40
+    max_perp_force_rate_nps: 20.0
+    disable_static_vehicle_pid: true
+    keep_support_trim: true
   # 从接管时实测姿态/绳向平滑转到水平静力平衡构型，使用同一个五次时间参数。
   transport_attitude_reference_enabled: true
   transport_equilibrium_reference_enabled: true
@@ -209,6 +292,11 @@ slung_payload:
   transport_support_trim_limit_n: 0.25 # 普通 I 上限；接管时在总推力余量内继承完整实测残差。
   transport_support_integral_gain_npm_s: 0.20
   transport_support_trim_rate_nps: 0.03
+  # 仅 pos_fast / coupled（关闭单机 native_position_pid 时）生效：
+  # 允许各机保留有符号推力偏置（避免 0 下界把各机个体推力差抹平），并用零和慢速姿态差分 Z-trim 消除 roll/pitch 静差。
+  transport_support_trim_lower_limit_n: -0.12
+  transport_support_attitude_integral_gain_n_per_rad_s: 0.025
+  transport_support_attitude_trim_rate_nps: 0.010
   landing_approach_fraction: 0.55    # MATLAB 降落前段保持绷紧控制的时长比例。
 
   # MATLAB 挂点顺序 [CF3, CF4, CF5]：+x 棱中点、-x/+y 顶点、-x/-y 顶点。
@@ -226,10 +314,19 @@ slung_payload:
   c1: 0.50
 
   # 负载姿态环：MATLAB 按负载惯量和目标带宽自动生成 kR/kOmega。
-  attitude_bandwidth_hz: [1.5, 1.5, 0.7]
+  # 70 Hz 真机下 kappa_attitude=20 较 MATLAB 1000 Hz 的 94.2 低 4.7 倍；
+  # 带宽由 [1.5, 1.5, 0.7] 降至 [0.85, 0.85, 0.65]（roll/pitch 权重约 0.32x，对应 200544
+  # 实飞降落段验证零饱和、rms=0.07 rad/s 的稳定阻尼区；偏航保持 0.65 Hz 以抑制静差）。
+  attitude_bandwidth_hz: [0.85, 0.85, 0.65]
   # 本轮保持 0.90，单独验证绳向力限制器修复；不以阻尼比取代稳定性验证。
   attitude_damping_ratio: 0.90
   yaw_channel_enabled: true
+  # 仅 velocity_free_beta，完整接管后非降落阶段启用的慢速偏航静差积分。
+  transport_yaw_integral:
+    enabled: true
+    gain_nm_per_rad_s: 0.001
+    limit_nm: 0.0012
+    rate_limit_nmps: 0.00015
 
   # 张力分配数值保护和绳向环参数。
   force_norm_epsilon: 1.0e-9

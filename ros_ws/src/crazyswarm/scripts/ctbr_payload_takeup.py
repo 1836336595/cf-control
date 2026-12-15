@@ -241,7 +241,7 @@ class PayloadTakeupMixin:
             return False
         cfg = self.slung_controller.config
         try:
-            links = self.slung_controller.equilibrium_link_units(payload["rotation"])
+            links = self.slung_controller.equilibrium_link_units(payload["rotation"], proposal)
             new_targets = takeup_vehicle_targets(
                 payload["position"], payload["rotation"], cfg.attachment_points_m,
                 target_distances, self.payload_takeup_outward_offset_m, link_units=links).T

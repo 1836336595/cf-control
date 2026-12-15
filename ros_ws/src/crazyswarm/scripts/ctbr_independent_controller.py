@@ -10,6 +10,7 @@ import numpy as np
 
 from ctbr_control_math import clamp_vector
 from native_position_pid import position_integral_step, position_pid_feedback
+from slung_potential_avoidance import independent_repulsion_acceleration
 
 
 class IndependentVehicleController:
@@ -115,10 +116,20 @@ class IndependentVehicleController:
                            position_error, velocity_error, target_acceleration,
                            independent_position_gain, independent_velocity_gain,
                            independent_integral_gain, prelift_vertical_integral,
-                           landing_vertical_integral, vertical_integral_active):
+                           landing_vertical_integral, vertical_integral_active,
+                           peer_positions=None):
         max_feedback = getattr(self.config, "independent_max_feedback_acceleration", None)
         max_feedback = (np.full(3, np.inf) if max_feedback is None
                         else np.asarray(max_feedback, dtype=float).reshape(3).copy())
+        options = target.get("independent_potential_avoidance", {})
+        phase = target.get("flight_phase")
+        released = target.get("flight_validation_landing_stage") == "vehicle_descent"
+        allowed = (not target.get("transport_mode", False)
+                   and target.get("transport_blend", 0.) <= 0.
+                   and (phase not in ("landing", "landing_settle") or released))
+        repulsion, active, raw_norm = independent_repulsion_acceleration(
+            target.get("independent_own_position", state["position"]), peer_positions,
+            flight_phase=phase, **dict(options, enabled=allowed and options.get("enabled", False)))
         if vertical_integral_active:
             vertical_prefix = "prelift" if prelift_vertical_integral else "landing"
             max_feedback[2] = float(target[vertical_prefix + "_vertical_feedback_limit_mps2"])
@@ -137,7 +148,7 @@ class IndependentVehicleController:
                 candidate_feedback = (
                     -independent_position_gain * position_error
                     -independent_velocity_gain * velocity_error
-                    -independent_integral_gain * candidate
+                    -independent_integral_gain * candidate + repulsion
                 )
                 delta_feedback_z = -independent_integral_gain[2] * (
                     candidate[2] - self.position_integral[2]
@@ -159,10 +170,21 @@ class IndependentVehicleController:
                 )
                 if not winds_up:
                     self.position_integral[2] = candidate[2]
-        feedback_acceleration, _, _ = position_pid_feedback(
+        feedback_acceleration, _, unclamped = position_pid_feedback(
             position_error, velocity_error, independent_position_gain,
             independent_velocity_gain, independent_integral_gain,
             self.position_integral, max_feedback)
+        self._last_independent_repulsion_diagnostics = {}
+        if options.get("enabled", False):
+            applied = np.zeros(3)
+            if active:
+                combined = np.clip(unclamped + repulsion, -max_feedback, max_feedback)
+                applied = combined - feedback_acceleration
+                feedback_acceleration = combined
+            self._last_independent_repulsion_diagnostics = dict(
+                independent_repulsion_active=bool(np.any(applied)),
+                independent_repulsion_accel=applied,
+                independent_repulsion_raw_norm_mps2=raw_norm)
         raw_desired_force = self.config.mass * (
             feedback_acceleration + target_acceleration +
             np.array([0.0, 0.0, self.config.gravity])

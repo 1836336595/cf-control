@@ -688,12 +688,16 @@ def _slung_manager(module, directory, parameter_overrides=None, use_live_payload
     if not use_live_payload_trajectory:
         # Legacy mission fixtures test the original derivative observer unless
         # a test explicitly requests the new beta branch in its overrides.
-        roots["slung_payload"]["state_feedback_mode"] = "pose_observer"
+        roots["slung_payload"].update(
+            state_feedback_mode="pose_observer", transport_force_mode="reference_cascade",
+            null_space_mode="static_radial", independent_potential_avoidance={"enabled": False},
+            attitude_bandwidth_hz=[1.5, 1.5, .7], prelift_confirm_s=.5)
         roots["slung_payload"]["trajectory"] = {"mode": "hover"}
         # Legacy unit cases keep the original post-reference adaptation gate;
         # live replay and explicit feature cases opt into the new early gate.
         roots["slung_payload"]["transport_attitude_trim_dynamic_enabled"] = False
         roots["slung_payload"]["transport_attitude_trim_during_lift_enabled"] = False
+        roots["slung_payload"].pop("coupled_link_controller", None)
         roots["slung_payload"]["flight_validation_transport_s"] = 60.
         roots["ctbr_trajectory"]["hover_duration_s"] = 60.
     flight_overrides = {name: value for name, value in (parameter_overrides or {}).items()
@@ -710,7 +714,7 @@ def _slung_manager(module, directory, parameter_overrides=None, use_live_payload
     module.rospy.Timer = lambda *_args: None
     module.rospy.Duration = lambda duration: duration
     module.rospy.Time.now = lambda: types.SimpleNamespace(to_sec=lambda: 100.0)
-    manager = module.MultiCtbrControllerNode()
+    manager = module.MultiCtbrControllerNode(offline_replay=True)
     payload = dict(_state(), valid=True, body_rate=np.zeros(3),
                    position=np.array([0.0, 0.0, 0.025]), received_time=0.0)
     manager.latest_payload_state = payload

@@ -163,6 +163,15 @@ class FlightCsvLogger:
         "transport_hold_integral_force_x", "transport_hold_integral_force_y", "transport_hold_integral_force_z",
         "transport_hold_integral_force_dot_x", "transport_hold_integral_force_dot_y", "transport_hold_integral_force_dot_z",
         "transport_feedback_controller", "transport_full_pid_learning", "transport_full_pid_freeze_reason",
+        "native_pid_active", "disable_static_transport_feedback",
+        "nominal_link_direction_x", "nominal_link_direction_y", "nominal_link_direction_z",
+        "nominal_link_rate_x", "nominal_link_rate_y", "nominal_link_rate_z",
+        "nominal_link_acceleration_perp_x", "nominal_link_acceleration_perp_y", "nominal_link_acceleration_perp_z",
+        "pos_fast_position_error_x", "pos_fast_position_error_y", "pos_fast_position_error_z",
+        "pos_fast_velocity_error_x", "pos_fast_velocity_error_y", "pos_fast_velocity_error_z",
+        "pos_fast_perp_force_raw_x", "pos_fast_perp_force_raw_y", "pos_fast_perp_force_raw_z",
+        "pos_fast_perp_force_x", "pos_fast_perp_force_y", "pos_fast_perp_force_z",
+        "pos_fast_force_magnitude_limited", "pos_fast_force_rate_limited",
         "transport_full_pid_duplicate_tick", "transport_full_pid_integral_gate_m", "transport_full_pid_gate_open",
         "transport_full_pid_integral_limit_active", "transport_full_pid_feedback_limit_active",
         "transport_full_pid_force_budget_limited", "transport_full_pid_rate_budget_limited",
@@ -240,6 +249,19 @@ class FlightCsvLogger:
         "transport_landing_feedforward_raw", "transport_landing_feedforward_applied") for axis in "xyz"]
     FIELDS += ["landing_pid_gain_p_z", "landing_pid_gain_d_z", "landing_pid_gain_i_z"]
     FIELDS += ["payload_attitude_feedback_scale", "transport_landing_feedforward_gain"]
+
+    FIELDS += [
+        "null_space_mode_active", "inter_uav_dist_min_m",
+        "inter_uav_dist_12_m", "inter_uav_dist_13_m", "inter_uav_dist_23_m",
+        "null_space_target_rms_n", "null_space_applied_rms_n",
+        "null_space_rate_rms_nps", "null_space_wrench_residual_inf",
+        "potential_energy_total", "independent_repulsion_active",
+        "independent_repulsion_accel_x", "independent_repulsion_accel_y",
+        "independent_repulsion_accel_z", "independent_repulsion_raw_norm_mps2",
+        "payload_yaw_integral_active", "payload_yaw_integral_error_rad",
+        "payload_yaw_integral_moment_nm", "payload_yaw_integral_rate_nmps",
+        "payload_yaw_integral_saturated",
+    ]
 
     def __init__(self, directory, prefix):
         directory = os.path.expanduser(directory)

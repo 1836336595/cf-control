@@ -91,7 +91,7 @@ class SlungPreliftMujocoTest(unittest.TestCase):
         self.assertEqual(result["phases"][-1], "landing", result)
         self.assertEqual(manager.payload_validation_landing_stage, "payload_lowering")
         self.assertTrue(manager.payload_transport_active)
-        self.assertTrue(manager._payload_ready(result["final_time_s"]))
+        self.assertTrue(result["payload_ready_at_exit"])
         self.assertGreater(injected[0].injection_time, result["handoff_time_s"] + 17.)
         self.assertGreater(result["minimum_vehicle_distance_m"], .30)
         self.assertGreaterEqual(result["minimum_clearance_m"], .15)

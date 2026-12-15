@@ -14,6 +14,7 @@ from slung_landing import SlungLandingProfile
 from slung_load_controller import smoothstep5_profile
 from slung_load_controller import translate_vehicle_references
 from slung_prelift_trajectory import handoff_references
+from slung_potential_avoidance import distance_fields
 from slung_reference import attachment_rotation_reference
 from slung_reference import cable_direction_reference
 import math
@@ -58,6 +59,20 @@ class PayloadReferenceMixin:
                         self.payload_circle_reference.center_position.tolist(), circle_cfg.cone_half_angle_deg,
                         circle_cfg.cone_period_s, circle_cfg.cone_transition_s,
                         start-float(self.payload_transport_start_time), self.payload_circle_reference.duration)
+                elif (circle_cfg.mode == "figure_eight"
+                      and circle_cfg.figure_eight_style == "matlab_sine"):
+                    rospy.loginfo(
+                        "[负载轨迹 figure_eight] MATLAB 正弦双纽线中心=%s m，幅值 [%.3f, %.3f] m，"
+                        "角频率 [%.4f, %.4f] rad/s，周期数 %.0f，环绕 %.3f s，yaw 固定=%s；"
+                        "接管后 %.3f s 启动。",
+                        self.payload_circle_reference.center_position.tolist(),
+                        circle_cfg.figure_eight_amplitude_x_m,
+                        circle_cfg.figure_eight_amplitude_y_m,
+                        circle_cfg.figure_eight_omega_x_radps,
+                        circle_cfg.figure_eight_omega_y_radps,
+                        circle_cfg.revolutions, self.payload_circle_reference.duration,
+                        circle_cfg.figure_eight_lock_yaw,
+                        start-float(self.payload_transport_start_time))
                 else:
                     rospy.loginfo(
                         "[负载轨迹 %s] 中心/交点=%s m，半径 %.3f m，中心高度 %.3f m，方向 %s，"
@@ -72,7 +87,9 @@ class PayloadReferenceMixin:
                 rospy.loginfo("[负载轨迹 %s] 参考阶段 %s，进度 %.1f%%；朝向策略=%s。",
                               circle_cfg.mode, self.payload_circle_state["phase"],
                               100.*self.payload_circle_state["progress"],
-                              {"figure_eight":"沿运行切线", "circle":"朝向圆心",
+                              {"figure_eight": ("固定 yaw" if circle_cfg.figure_eight_style == "matlab_sine"
+                                                 and circle_cfg.figure_eight_lock_yaw else "沿运行切线"),
+                               "circle":"朝向圆心",
                                "attitude_cone":"质心固定，机体 +Z 绕世界 +Z 扫锥"}[circle_cfg.mode])
             desired_position = self.payload_circle_reference.entry_position
             if float(now) >= self.payload_circle_reference.start_time:
@@ -191,7 +208,7 @@ class PayloadReferenceMixin:
         core = self.slung_controller
         matrix = core._allocation_matrix()
         allocation = matrix.T@np.linalg.solve(matrix@matrix.T, np.eye(6))
-        bias = core._internal_bias(matrix, core.config.payload_mass_kg, core.config.gravity_mps2)
+        bias = core.equilibrium_bias(rotation)
         cables = equilibrium_cable_reference(rotation, omega, alpha, allocation, bias,
             np.array([0., 0., core.config.payload_mass_kg*core.config.gravity_mps2]))
         cross = lambda x: np.array([[0.,-x[2],x[1]],[x[2],0.,-x[0]],[-x[1],x[0],0.]])
@@ -202,6 +219,35 @@ class PayloadReferenceMixin:
         return ((position[:, None]+rotation@rho-lengths*cables["directions"]).T,
                 (velocity[:, None]+rotation_dot@rho-lengths*cables["direction_rates"]).T,
                 (acceleration[:, None]+rotation_ddot@rho-lengths*cables["direction_accelerations"]).T)
+
+    def _potential_hold_offsets(self, target, result, blend, blend_dot, blend_ddot, landing):
+        """Correct both sides of the PID handoff in the moving reference frame."""
+        core = self.slung_controller
+        cfg = core.config
+        rotation = target["rotation"]
+        matrix = core._allocation_matrix_cache
+        allocation = matrix.T @ np.linalg.solve(matrix @ matrix.T, np.eye(6))
+        gravity = np.array([0., 0., cfg.payload_mass_kg * cfg.gravity_mps2])
+        args = (rotation, target["body_rate"], target["body_rate_dot"], allocation)
+        baseline = core.equilibrium_bias(rotation)
+        lengths = self.payload_transport_initial_link_distances
+        if landing and self.payload_landing_rope_directions is not None:
+            # Measured rope directions already contain the displacement at
+            # touchdown approach. Apply only changes since that snapshot.
+            lengths = self.payload_landing_rope_distances
+            if self.payload_circle_config.mode != "attitude_cone":
+                baseline = self._landing_potential_bias
+        if lengths is None:
+            lengths = cfg.link_lengths_m
+        equilibrium = equilibrium_cable_reference(*args, baseline, gravity)
+        moving = equilibrium_cable_reference(
+            *args, result["null_space_force_body"], gravity,
+            result["null_space_rate_body"], result["null_space_acceleration_body"])
+        dq, dv, da = (moving[key] - equilibrium[key] for key in
+                      ("directions", "direction_rates", "direction_accelerations"))
+        return (-(lengths * blend * dq).T,
+                -(lengths * (blend * dv + blend_dot * dq)).T,
+                -(lengths * (blend * da + 2.*blend_dot * dv + blend_ddot * dq)).T)
 
     def _transport_overrides(self, now):
         if self.transport_mode != "slung_load" or not self.slung_controller:
@@ -247,10 +293,19 @@ class PayloadReferenceMixin:
         if self.payload_circle_config.mode == "figure_eight":
             # Level and align with the first lobe's limiting tangent while the
             # load is still in the existing smooth startup reference.
-            sign = 1. if self.payload_circle_config.direction == "ccw" else -1.
-            yaw = -sign*math.pi/2.
+            if self.payload_circle_config.figure_eight_style == "matlab_sine":
+                cfg = self.payload_circle_config
+                sign = 1. if cfg.direction == "ccw" else -1.
+                yaw = (0. if cfg.figure_eight_lock_yaw else math.atan2(
+                    sign * cfg.figure_eight_amplitude_y_m * cfg.figure_eight_omega_y_radps,
+                    sign * cfg.figure_eight_amplitude_x_m * cfg.figure_eight_omega_x_radps))
+            else:
+                sign = 1. if self.payload_circle_config.direction == "ccw" else -1.
+                yaw = -sign*math.pi/2.
             target_rotation = np.array([[math.cos(yaw),-math.sin(yaw),0.],
                 [math.sin(yaw),math.cos(yaw),0.],[0.,0.,1.]])
+        initial_base_rotation = target_rotation.copy()
+        desired_payload_position = None
         landing = any(target.get("flight_phase") in ("landing", "landing_settle")
                       for target in targets)
         circle_landing_motion = self._circle_landing_reference(now) if landing else None
@@ -328,6 +383,7 @@ class PayloadReferenceMixin:
                 self.payload_touchdown_detector = detector
                 self.payload_landing_rope_directions = directions
                 self.payload_landing_rope_distances = distances
+                self._landing_potential_bias = self.slung_controller.null_space_potential.force.copy()
                 rospy.loginfo("负载受控下降参考 %.2f s，速度上限 %.3f m/s，加速度上限 %.3f m/s²。",
                               self.payload_landing_profile.duration, self.payload_landing_max_speed_mps,
                               self.payload_landing_max_acceleration_mps2)
@@ -461,10 +517,10 @@ class PayloadReferenceMixin:
             hold_delta = self.payload_ramp_position_hold_gain_scale - transport_hold_scale
             transport_hold_scale += (1.0 - lift_progress) * hold_delta
             transport_hold_scale_dot = -float(lift_profile[1]) * hold_delta
+        blend_ddot = (float(smoothstep5_profile(
+            float(now) - self.payload_transport_start_time, self.payload_tension_ramp_s
+        )[2]) if transport_blend < 1.0 and not landing else 0.0)
         if self.payload_handoff_reference_positions is not None:
-            blend_ddot = (float(smoothstep5_profile(
-                float(now) - self.payload_transport_start_time, self.payload_tension_ramp_s
-            )[2]) if transport_blend < 1.0 else 0.0)
             held_positions = (self.payload_handoff_reference_positions
                               + (payload_target_position - self.payload_transport_start_position))
             if attitude_reference is not None:
@@ -479,17 +535,24 @@ class PayloadReferenceMixin:
             )
             vehicle_reference_velocities += bias_velocities
             vehicle_reference_accelerations += bias_accelerations
-        link_gain_scale = transport_blend * self.payload_transport_link_gain_scale
-        if (not landing and transport_blend >= 1.0
-                and self.payload_transport_steady_link_gain_scale < 1.0):
-            steady_profile = smoothstep5_profile(
-                max(0.0, now - self.payload_transport_start_time - self.payload_tension_ramp_s),
-                self.payload_reference_lift_s,
+        if getattr(self, "payload_use_direct_link_gain_ramp", False):
+            link_gain_scale = (
+                float(transport_blend)
+                if getattr(self, "payload_link_gain_scale_with_blend", True)
+                else 1.0
             )
-            link_gain_scale *= (
-                1.0 - (1.0 - self.payload_transport_steady_link_gain_scale)
-                * float(steady_profile[0])
-            )
+        else:
+            link_gain_scale = transport_blend * self.payload_transport_link_gain_scale
+            if (not landing and transport_blend >= 1.0
+                    and self.payload_transport_steady_link_gain_scale < 1.0):
+                steady_profile = smoothstep5_profile(
+                    max(0.0, now - self.payload_transport_start_time - self.payload_tension_ramp_s),
+                    self.payload_reference_lift_s,
+                )
+                link_gain_scale *= (
+                    1.0 - (1.0 - self.payload_transport_steady_link_gain_scale)
+                    * float(steady_profile[0])
+                )
         if landing:
             progress, progress_dot, _ = smoothstep5_profile(
                 now - self.payload_landing_start_time, self.payload_landing_gain_transition_s)
@@ -601,6 +664,17 @@ class PayloadReferenceMixin:
             "payload_attitude_gain": self.payload_attitude_gain,
             "payload_rate_gain": self.payload_rate_gain,
             "payload_yaw_enabled": self.payload_yaw_enabled,
+            "payload_landing_active": bool(landing),
+            "transport_blend": float(transport_blend),
+            "payload_yaw_integral_weight": (
+                float(np.clip(1.0 - smoothstep5_profile(
+                    now - self.payload_landing_start_time,
+                    self.payload_landing_gain_transition_s)[0], 0.0, 1.0)
+                    if landing and self.payload_landing_start_time is not None else 1.0)),
+            "payload_yaw_integral_weight_rate_nmps": (
+                -float(smoothstep5_profile(now - self.payload_landing_start_time,
+                                           self.payload_landing_gain_transition_s)[1])
+                if landing and self.payload_landing_start_time is not None else 0.0),
             "link_gain_scale": link_gain_scale,
             # During TENSION_RAMP the target position is the measured TAKEUP
             # anchor.  Keep an independent hold term while the load force is
@@ -611,6 +685,20 @@ class PayloadReferenceMixin:
             ),
             "transport_blend_dot": transport_blend_dot,
         }
+        if (circle_motion is not None
+                and circle_motion.get("phase") == "figure_eight"
+                and self.payload_circle_config.mode == "figure_eight"
+                and self.payload_circle_config.figure_eight_style == "matlab_sine"
+                and self.payload_circle_config.figure_eight_lock_yaw):
+            # The MATLAB comparison reference provides exact translation
+            # jerk/snap and locks yaw, so zero angular higher derivatives are
+            # exact.  Forward them to the nominal link feedforward allocator.
+            target.update(
+                jerk=circle_motion["jerk"].copy(),
+                snap=circle_motion["snap"].copy(),
+                body_rate_ddot=np.zeros(3),
+                body_rate_dddot=np.zeros(3),
+            )
         lowering_progress = (float(np.clip(smoothstep5_profile(
             now - self.payload_landing_start_time, self.payload_landing_gain_transition_s)[0], 0., 1.))
             if landing else 0.)
@@ -619,6 +707,27 @@ class PayloadReferenceMixin:
         lowering_feedforward_gain = 1. + lowering_progress * (
             self.payload_landing_feedforward_gain - 1.)
         target["payload_attitude_feedback_scale"] = attitude_feedback_scale
+        if (self.slung_controller.config.nominal_link_feedforward_enabled
+                and self.slung_controller.config.transport_force_mode != "reference_cascade"
+                and not ("jerk" in target and self.slung_controller.config.nominal_link_feedforward_method
+                         in ("analytic_or_central_diff", "analytic"))):
+            h = float(self.slung_controller.config.nominal_link_central_diff_dt_s)
+            ref_minus = self._open_loop_payload_reference_at(
+                float(now) - h, initial_base_rotation, desired_payload_position, landing)
+            ref_plus = self._open_loop_payload_reference_at(
+                float(now) + h, initial_base_rotation, desired_payload_position, landing)
+            ref_minus2 = self._open_loop_payload_reference_at(
+                float(now) - 2.0 * h, initial_base_rotation, desired_payload_position, landing)
+            ref_plus2 = self._open_loop_payload_reference_at(
+                float(now) + 2.0 * h, initial_base_rotation, desired_payload_position, landing)
+            if ref_minus is not None and ref_plus is not None:
+                target["nominal_reference_samples"] = {
+                    "dt_s": h,
+                    "minus": ref_minus,
+                    "plus": ref_plus,
+                    "minus2": ref_minus2,
+                    "plus2": ref_plus2,
+                }
         payload_control_dt = getattr(self, "payload_control_dt", now - self.last_tick)
         observer = getattr(self, "payload_state_observer", None)
         if hasattr(observer, "set_reference"):
@@ -626,36 +735,65 @@ class PayloadReferenceMixin:
             # Keep the auxiliary state across TAKEUP -> ramp -> lift -> landing.
             with self.payload_state_observer_lock:
                 observer.set_reference(target, payload_state["sample_time"])
+        target["potential_dt_s"] = getattr(self, "payload_elapsed_s", payload_control_dt)
+        target["potential_tick"] = float(now)
         result = self.slung_controller.compute(
             payload_state, vehicle_states, target,
             payload_control_dt,
         )
         if result is None:
             return {}
+        if (self.slung_controller.config.transport_force_mode == "reference_cascade"
+                and self.slung_controller.config.null_space_mode in (
+                    "potential_ch7", "potential_repulsive")
+                and self.slung_controller.sync_potential_to_hold_reference):
+            dp, dv, da = self._potential_hold_offsets(
+                target, result, transport_blend, transport_blend_dot, blend_ddot, landing)
+            vehicle_reference_positions = vehicle_reference_positions + dp
+            physical_positions = physical_positions + dp
+            vehicle_reference_velocities = vehicle_reference_velocities + dv
+            hold_velocities = hold_velocities + dv
+            vehicle_reference_accelerations = vehicle_reference_accelerations + da
+            hold_accelerations = hold_accelerations + da
+        dynamic_anchor_mode = self.slung_controller.config.transport_force_mode == "pos_fast"
+        disable_static_feedback = bool(
+            getattr(self, "payload_disable_static_transport_feedback", False)
+        )
         trim_dot = np.zeros(3)
-        if not self.payload_support_trim.initialized and self.payload_handoff_forces is not None:
-            self.payload_support_trim.initialize(
-                self.payload_handoff_forces[:, 2],
-                [output["force"][2] for output in result["vehicles"]],
-                available_z=[v.controller.config.max_command_thrust for v in self.vehicles],
-            )
-        if self.payload_support_trim.initialized:
-            saturated = [
-                bool(getattr(vehicle, "last_control_command", None) is not None and
-                     vehicle.last_control_command["collective_thrust"] >=
-                     vehicle.controller.config.max_command_thrust - 0.01)
-                for vehicle in self.vehicles
-            ]
-            trim, trim_dot = self.payload_support_trim.update(
-                float(payload_target_position[2] - payload_state["position"][2]),
-                getattr(self, "payload_control_dt", 1.0 / self.rate_hz), saturated,
-            )
-        else:
+        if not getattr(self, "payload_keep_support_trim", True):
             trim = np.zeros(3)
-        if landing and self.payload_unload_start_time is not None:
-            unload = smoothstep5_profile(now - self.payload_unload_start_time, self.payload_landing_unload_s)
-            trim = (1 - unload[0]) * self.payload_landing_trim_at_unload
-            trim_dot = -unload[1] * self.payload_landing_trim_at_unload
+        else:
+            if not self.payload_support_trim.initialized and self.payload_handoff_forces is not None:
+                self.payload_support_trim.initialize(
+                    self.payload_handoff_forces[:, 2],
+                    [output["force"][2] for output in result["vehicles"]],
+                    available_z=[v.controller.config.max_command_thrust for v in self.vehicles],
+                )
+            if self.payload_support_trim.initialized:
+                saturated = [
+                    bool(getattr(vehicle, "last_control_command", None) is not None and
+                         vehicle.last_control_command["collective_thrust"] >=
+                         vehicle.controller.config.max_command_thrust - 0.01)
+                    for vehicle in self.vehicles
+                ]
+                attitude_error_world = target_rotation @ result["payload_attitude_error"]
+                attachment_world = (
+                    payload_state["rotation"]
+                    @ self.slung_controller.config.attachment_points_m
+                )
+                trim, trim_dot = self.payload_support_trim.update(
+                    float(payload_target_position[2] - payload_state["position"][2]),
+                    getattr(self, "payload_control_dt", 1.0 / self.rate_hz), saturated,
+                    attitude_error_world=attitude_error_world,
+                    attachment_world=attachment_world,
+                    attitude_learning=(not landing) and (float(transport_blend) >= 0.99),
+                )
+            else:
+                trim = np.zeros(3)
+            if landing and self.payload_unload_start_time is not None:
+                unload = smoothstep5_profile(now - self.payload_unload_start_time, self.payload_landing_unload_s)
+                trim = (1 - unload[0]) * self.payload_landing_trim_at_unload
+                trim_dot = -unload[1] * self.payload_landing_trim_at_unload
         overrides = {}
         for index, vehicle in enumerate(self.vehicles):
             output = result["vehicles"][index]
@@ -673,17 +811,23 @@ class PayloadReferenceMixin:
             force[2] += trim[index]
             force_dot = output["force_dot"].copy()
             force_dot[2] += trim_dot[index]
+            position_target = (output["pos_fast_position_hold"].copy()
+                               if dynamic_anchor_mode else vehicle_reference_positions[index].copy())
+            velocity_target = (output["pos_fast_velocity_hold"].copy()
+                              if dynamic_anchor_mode else vehicle_reference_velocities[index].copy())
             overrides[id(vehicle)] = {
                 "transport_mode": True,
                 "independent_mode": False,
                 "transport_blend": transport_blend,
                 "transport_blend_dot": transport_blend_dot,
                 "transport_filter_reset": bool(transport_blend <= 1.0e-9),
-                "position": vehicle_reference_positions[index].copy(),
-                "velocity": vehicle_reference_velocities[index].copy(),
+                "position": position_target.copy(),
+                "velocity": velocity_target.copy(),
                 "acceleration": vehicle_reference_accelerations[index].copy(),
-                "position_hold_position": physical_positions[index].copy(),
-                "position_hold_velocity": hold_velocities[index].copy(),
+                "position_hold_position": (position_target.copy()
+                    if dynamic_anchor_mode else physical_positions[index].copy()),
+                "position_hold_velocity": (velocity_target.copy()
+                    if dynamic_anchor_mode else hold_velocities[index].copy()),
                 "position_hold_acceleration": hold_accelerations[index].copy(),
                 "payload_target_rotation": target_rotation.copy(),
                 "payload_target_body_rate": target["body_rate"].copy(),
@@ -732,6 +876,11 @@ class PayloadReferenceMixin:
                 "payload_yaw_enabled": self.payload_yaw_enabled,
                 "payload_desired_force": result["desired_force"],
                 "payload_desired_moment": result["desired_moment"],
+                "payload_yaw_integral_active": result["payload_yaw_integral_active"],
+                "payload_yaw_integral_error_rad": result["payload_yaw_integral_error_rad"],
+                "payload_yaw_integral_moment_nm": result["payload_yaw_integral_moment_nm"],
+                "payload_yaw_integral_rate_nmps": result["payload_yaw_integral_rate_nmps"],
+                "payload_yaw_integral_saturated": result["payload_yaw_integral_saturated"],
                 "payload_attitude_feedback_scale": attitude_feedback_scale,
                 "payload_landing_attitude_feedforward_gain": lowering_feedforward_gain,
                 "transport_link_gain_scale": self.payload_transport_link_gain_scale,
@@ -782,6 +931,28 @@ class PayloadReferenceMixin:
                 "payload_filter_derivatives_valid": payload_state.get(
                     "derivatives_valid", False
                 ),
+                "disable_static_transport_feedback": disable_static_feedback,
+                "native_pid_active": False if disable_static_feedback else (
+                    self.payload_transport_feedback_controller == "native_position_pid"),
+                "nominal_link_direction": output["nominal_link_direction"].copy(),
+                "nominal_link_rate": output["nominal_link_rate"].copy(),
+                "nominal_link_acceleration_perp": output[
+                    "nominal_link_acceleration_perp"].copy(),
+                "pos_fast_position_error": output["pos_fast_position_error"].copy(),
+                "pos_fast_velocity_error": output["pos_fast_velocity_error"].copy(),
+                "pos_fast_perp_force_raw": output["pos_fast_perp_force_raw"].copy(),
+                "pos_fast_perp_force": output["pos_fast_perp_force"].copy(),
+                "pos_fast_force_magnitude_limited": bool(
+                    output["pos_fast_force_magnitude_limited"]),
+                "pos_fast_force_rate_limited": bool(
+                    output["pos_fast_force_rate_limited"]),
+                "null_space_mode_active": result["null_space_mode_active"],
+                "null_space_target_rms_n": result["null_space_target_rms_n"],
+                "null_space_applied_rms_n": result["null_space_applied_rms_n"],
+                "null_space_rate_rms_nps": result["null_space_rate_rms_nps"],
+                "null_space_wrench_residual_inf": result["null_space_wrench_residual_inf"],
+                "potential_energy_total": result["potential_energy_total"],
+                **distance_fields(result["inter_uav_distances_m"]),
             }
             if self.payload_handoff_forces is not None:
                 overrides[id(vehicle)]["handoff_force"] = self.payload_handoff_forces[index].copy()
@@ -790,7 +961,8 @@ class PayloadReferenceMixin:
         try:
             self._apply_attitude_reference_trim(now, payload_state, control_states,
                                                overrides, landing)
-            if circle_motion is not None or circle_landing_motion is not None:
+            if ((circle_motion is not None or circle_landing_motion is not None)
+                    and self.slung_controller.config.transport_force_mode == "reference_cascade"):
                 self._apply_circle_formation_feedforward(
                     overrides, circle_motion or circle_landing_motion, payload_control_dt)
         except (ValueError, ArithmeticError, np.linalg.LinAlgError) as error:
@@ -812,6 +984,132 @@ class PayloadReferenceMixin:
             target["_payload_control_state"] = deepcopy(payload_state)
             target["_payload_control_time"] = float(now)
         return overrides
+
+    def _open_loop_payload_reference_at(self, sample_time, base_rotation,
+                                        desired_position, landing):
+        """Evaluate pure open-loop payload reference (a_r, R_r, w_r, alpha_r).
+
+        Read-only evaluation used for symmetric central-difference derivatives
+        of the nominal cable direction. Never mutates state or reads measured
+        payload velocity/angular velocity.
+        """
+        sample_time = float(sample_time)
+        if not math.isfinite(sample_time):
+            return None
+        if landing:
+            if self.payload_landing_profile is None:
+                return None
+            _, _, acceleration = self.payload_landing_profile.evaluate(sample_time)
+            if self.payload_circle_landing_yaw is not None:
+                profile = self.payload_circle_landing_yaw["reference"]
+                state = profile.evaluate(sample_time)
+                if (self.payload_circle_config.mode == "attitude_cone"
+                        and sample_time >= profile.end_time):
+                    end = profile.evaluate(profile.end_time)
+                    blend = smoothstep5_profile(
+                        sample_time - profile.end_time,
+                        self.payload_circle_config.cone_transition_s)
+                    level = attachment_rotation_reference(
+                        end["rotation"], np.eye(3),
+                        self.slung_controller.config.attachment_points_m, *blend)
+                    rotation = level["rotation"]
+                    body_rate = level["omega_body"]
+                    body_rate_dot = level["alpha_body"]
+                else:
+                    rotation = state["rotation"]
+                    body_rate = state["body_rate"]
+                    body_rate_dot = state["body_rate_dot"]
+            else:
+                rotation = base_rotation.copy()
+                body_rate = np.zeros(3)
+                body_rate_dot = np.zeros(3)
+            return {
+                "acceleration": np.asarray(acceleration, dtype=float),
+                "rotation": np.asarray(rotation, dtype=float),
+                "body_rate": np.asarray(body_rate, dtype=float),
+                "body_rate_dot": np.asarray(body_rate_dot, dtype=float),
+            }
+
+        if (self.payload_transport_start_time is None
+                or self.payload_transport_start_position is None):
+            return None
+        circle_ref = self.payload_circle_reference
+        circle_eval = (
+            circle_ref.evaluate(sample_time)
+            if circle_ref is not None else None
+        )
+        if circle_ref is not None and sample_time >= circle_ref.start_time:
+            acceleration = circle_eval["acceleration"].copy()
+        else:
+            elapsed = max(0.0, sample_time - float(self.payload_transport_start_time))
+            ramp_s = float(self.payload_tension_ramp_s)
+            lift_s = float(self.payload_reference_lift_s)
+            if elapsed < ramp_s:
+                acceleration = np.zeros(3)
+            else:
+                goal_pos = (
+                    circle_ref.entry_position
+                    if circle_ref is not None else desired_position
+                )
+                if goal_pos is None:
+                    return None
+                profile = smoothstep5_profile(elapsed - ramp_s, lift_s)
+                displacement = (
+                    np.asarray(goal_pos, dtype=float)
+                    - self.payload_transport_start_position
+                )
+                acceleration = profile[2] * displacement
+
+        rotation = base_rotation.copy()
+        body_rate = np.zeros(3)
+        body_rate_dot = np.zeros(3)
+        if (self.payload_attitude_reference_enabled
+                and self.payload_transport_start_rotation is not None
+                and self.payload_transport_goal_rotation is not None):
+            att_profile = smoothstep5_profile(
+                max(0.0, sample_time - float(self.payload_transport_start_time)),
+                self.payload_attitude_reference_s,
+            )
+            att_profile[0] = np.clip(att_profile[0], 0.0, 1.0)
+            att_ref = attachment_rotation_reference(
+                self.payload_transport_start_rotation,
+                self.payload_transport_goal_rotation,
+                self.slung_controller.config.attachment_points_m,
+                *att_profile,
+            )
+            rotation = att_ref["rotation"]
+            body_rate = att_ref["omega_body"]
+            body_rate_dot = att_ref["alpha_body"]
+        if circle_eval is not None and circle_ref is not None:
+            if self.payload_circle_config.mode == "attitude_cone":
+                base_rot = rotation.copy()
+                rotation = circle_eval["rotation"] @ base_rot
+                added_omega = base_rot.T @ circle_eval["body_rate"]
+                body_rate_dot = (
+                    body_rate_dot
+                    + base_rot.T @ circle_eval["body_rate_dot"]
+                    - np.cross(body_rate, added_omega)
+                )
+                body_rate = body_rate + added_omega
+            else:
+                base_rot = rotation.copy()
+                relative_rot = (
+                    circle_eval["rotation"] @ circle_ref.initial_rotation.T
+                )
+                rotation = relative_rot @ base_rot
+                yaw_omega = base_rot.T @ np.array([0.0, 0.0, circle_eval["yaw_rate"]])
+                body_rate_dot = (
+                    body_rate_dot
+                    + base_rot.T @ np.array([0.0, 0.0, circle_eval["yaw_acceleration"]])
+                    - np.cross(body_rate, yaw_omega)
+                )
+                body_rate = body_rate + yaw_omega
+        return {
+            "acceleration": np.asarray(acceleration, dtype=float),
+            "rotation": np.asarray(rotation, dtype=float),
+            "body_rate": np.asarray(body_rate, dtype=float),
+            "body_rate_dot": np.asarray(body_rate_dot, dtype=float),
+        }
 
     def _apply_circle_formation_feedforward(self, overrides, motion, dt):
         """Add the cable's tangential reference acceleration once, in N.

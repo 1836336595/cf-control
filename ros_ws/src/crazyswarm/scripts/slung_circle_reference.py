@@ -56,6 +56,16 @@ class CircleTrajectoryConfig:
     settle_s: float = 3.
     center_xy: object = None
     direction: str = "ccw"
+    # ``circular_lobes`` preserves the original Crazyswarm reference.  The
+    # MATLAB comparison uses the sinusoidal Lemniscate of Gerono instead.
+    figure_eight_style: str = "circular_lobes"
+    figure_eight_amplitude_x_m: float = 1.20
+    figure_eight_amplitude_y_m: float = 1.20
+    figure_eight_omega_x_radps: float = math.pi * 0.10
+    figure_eight_omega_y_radps: float = math.pi * 0.20
+    figure_eight_cruise_duration_s: float = 45.0
+    figure_eight_blend_time_s: float = 5.0
+    figure_eight_lock_yaw: bool = True
     cone_half_angle_deg: float = 10.
     cone_period_s: float = 30.
     cone_transition_s: float = 5.
@@ -65,6 +75,21 @@ class CircleTrajectoryConfig:
             raise ValueError("trajectory mode must be hover, circle, figure_eight, or attitude_cone")
         if not isinstance(self.direction, str) or self.direction not in ("ccw", "cw"):
             raise ValueError("trajectory direction must be ccw or cw")
+        if (not isinstance(self.figure_eight_style, str)
+                or self.figure_eight_style not in ("circular_lobes", "matlab_sine")):
+            raise ValueError("figure_eight_style must be circular_lobes or matlab_sine")
+        if not isinstance(self.figure_eight_lock_yaw, (bool, np.bool_)):
+            raise ValueError("figure_eight_lock_yaw must be boolean")
+        for name in (
+                "figure_eight_amplitude_x_m", "figure_eight_amplitude_y_m",
+                "figure_eight_omega_x_radps", "figure_eight_omega_y_radps",
+                "figure_eight_cruise_duration_s"):
+            object.__setattr__(self, name, _scalar(getattr(self, name), name, 0., True))
+        object.__setattr__(self, "figure_eight_blend_time_s", _scalar(
+            self.figure_eight_blend_time_s, "figure_eight_blend_time_s", 0.))
+        if (self.figure_eight_blend_time_s * 2. > self.figure_eight_cruise_duration_s
+                and self.figure_eight_style == "matlab_sine"):
+            raise ValueError("figure_eight_blend_time_s must be at most half the cruise duration")
         for name in ("radius_m", "speed_mps", "revolutions", "ramp_s"):
             object.__setattr__(self, name, _scalar(getattr(self, name), name, 0., True))
         if self.mode in ("figure_eight", "attitude_cone") and not self.revolutions.is_integer():
@@ -186,12 +211,16 @@ class PayloadCircleReference:
 
 
 class PayloadFigureEightReference:
-    """Two exact circular lobes joined at a stationary crossing.
+    """MATLAB-compatible sinusoidal eight or the legacy circular-lobe eight.
 
-    The right lobe runs first in the configured direction. The left lobe runs
-    in the opposite direction, preserving the tangent heading at the crossing.
-    Every lobe starts and stops with zero speed and acceleration. Body +X follows
-    the analytic tangent even at rest, so yaw stays continuous at each seam.
+    ``figure_eight_style=matlab_sine`` evaluates
+
+    ``x = Ax sin(wx tau)``, ``y = Ay sin(wy tau)``
+
+    with MATLAB's C5 smoothstep applied to phase speed so the final lobe closes.
+    The default lock-yaw setting keeps the payload heading at zero, matching
+    ``lockYaw=true`` in ``crazyflie_slung_parameters.m``.  The legacy circular
+    implementation remains available for old replay fixtures.
     """
 
     def __init__(self, hover_position, start_time, config):
@@ -202,6 +231,9 @@ class PayloadFigureEightReference:
         self.config = config
         if config.center_xy is not None:
             self._center[:2] = config.center_xy
+        if config.figure_eight_style == "matlab_sine":
+            self._initialize_matlab_sine()
+            return
         self._lobe_centers = (self._center
                               + np.array([[config.radius_m, 0., 0.], [-config.radius_m, 0., 0.]]))
         self._peak_rate = min(config.speed_mps/config.radius_m, 2.*math.pi/config.ramp_s)
@@ -212,6 +244,148 @@ class PayloadFigureEightReference:
         if not all(math.isfinite(value) for value in (self.duration, self.end_time)):
             raise ValueError("figure-eight timing must remain finite")
         self._lobe_count = 2*int(config.revolutions)
+
+    def _initialize_matlab_sine(self):
+        """Initialize the MATLAB ``crazyflie_slung_reference`` timing."""
+        config = self.config
+        self._amplitude = np.array([
+            config.figure_eight_amplitude_x_m,
+            config.figure_eight_amplitude_y_m,
+        ])
+        self._omega = np.array([
+            config.figure_eight_omega_x_radps,
+            config.figure_eight_omega_y_radps,
+        ])
+        self._cruise_duration = float(config.figure_eight_cruise_duration_s)
+        self._blend_time = float(config.figure_eight_blend_time_s)
+        # The symmetric speed ramps jointly remove one blend interval
+        # from the effective cruise time.
+        self._base_duration = (float(config.revolutions) * 2. * math.pi
+                               / float(np.min(self._omega)))
+        active_duration = max(self._cruise_duration - self._blend_time, np.finfo(float).eps)
+        self._time_scale = self._base_duration / active_duration
+        self.duration = self._cruise_duration
+        self.end_time = self.start_time + self.duration
+        self._sign = 1. if config.direction == "ccw" else -1.
+        self._lobe_count = 2 * int(config.revolutions)
+        self._lobe_centers = self._center + np.array([
+            [self._amplitude[0], 0., 0.],
+            [-self._amplitude[0], 0., 0.],
+        ])
+        if not all(math.isfinite(value) for value in (
+                self.duration, self.end_time, self._base_duration, self._time_scale)):
+            raise ValueError("figure-eight sinusoidal timing must remain finite")
+
+    def _matlab_sine_envelope(self, elapsed):
+        """Integrate a C5 speed ramp so no phase is spent past the last lobe."""
+        blend = self._blend_time
+        if blend <= elapsed <= self.duration - blend:
+            return np.array([elapsed - .5*blend, 1., 0., 0., 0.])
+        braking = elapsed > self.duration - blend
+        u = (self.duration - elapsed if braking else elapsed) / blend
+        # S'(u) = 2772 u^5 (1-u)^5. Integrate S for the phase clock,
+        # reflecting the start ramp at the endpoint to avoid cancellation.
+        integral = blend*u**7*(66. + u*(-247.5 + u*(385. + u*(-308. + u*(126. - 21.*u)))))
+        speed = u**6*(462. + u*(-1980. + u*(3465. + u*(-3080. + u*(1386. - 252.*u)))))
+        w = u*(1.-u)
+        direction = -1. if braking else 1.
+        return np.array([
+            self.duration - blend - integral if braking else integral,
+            speed,
+            direction*2772.*w**5 / blend,
+            13860.*w**4*(1.-2.*u) / blend**2,
+            direction*13860.*w**3*(4.-18.*w) / blend**3,
+        ])
+
+    def _evaluate_matlab_sine(self, now):
+        elapsed = float(np.clip(now - self.start_time, 0., self.duration))
+        if now <= self.start_time or now >= self.end_time:
+            yaw = self.initial_yaw
+            return {
+                "position": self._center.copy(),
+                "velocity": np.zeros(3),
+                "acceleration": np.zeros(3),
+                "jerk": np.zeros(3),
+                "snap": np.zeros(3),
+                "rotation": _yaw_rotation(yaw),
+                "yaw": yaw,
+                "yaw_rate": 0.0,
+                "yaw_acceleration": 0.0,
+                "phase": ("waiting" if now < self.start_time else
+                          "complete" if now >= self.end_time else "figure_eight"),
+                "progress": 0.0 if elapsed <= 0.0 else 1.0,
+                "lobe_index": 0 if elapsed <= 0.0 else self._lobe_count - 1,
+            }
+        phase_clock = self._matlab_sine_envelope(elapsed)
+        tau = self._sign * self._time_scale * phase_clock[0]
+        phase = self._omega * tau
+        position_xy = np.zeros((5, 2))
+        phase_derivatives = (
+            self._omega[:, None] * self._sign * self._time_scale
+            * phase_clock[1:][None, :]
+        )
+        theta_1, theta_2, theta_3, theta_4 = (
+            phase_derivatives[:, index] for index in range(4))
+        sine, cosine = np.sin(phase), np.cos(phase)
+        position_xy[0] = self._amplitude * sine
+        position_xy[1] = self._amplitude * cosine * theta_1
+        position_xy[2] = self._amplitude * (
+            cosine * theta_2 - sine * theta_1**2)
+        position_xy[3] = self._amplitude * (
+            cosine * theta_3 - 3.0 * sine * theta_1 * theta_2
+            - cosine * theta_1**3)
+        position_xy[4] = self._amplitude * (
+            sine * theta_1**4 - 6.0 * cosine * theta_1**2 * theta_2
+            - 3.0 * sine * theta_2**2 - 4.0 * sine * theta_1 * theta_3
+            + cosine * theta_4)
+        position = self._center.copy()
+        position[:2] += position_xy[0]
+        velocity = np.r_[position_xy[1], 0.]
+        acceleration = np.r_[position_xy[2], 0.]
+        jerk = np.r_[position_xy[3], 0.]
+        snap = np.r_[position_xy[4], 0.]
+        if self.config.figure_eight_lock_yaw:
+            yaw = yaw_rate = yaw_acceleration = 0.
+        else:
+            # Match MATLAB yawFromIdealTangent. The ideal tangent remains
+            # defined at the smooth-envelope endpoints, where actual velocity
+            # is zero. Rotation uses SO(3), so atan2 wrapping by 2*pi is benign.
+            tangent = self._amplitude * self._omega * (
+                self._sign * self._time_scale) * np.cos(phase)
+            tangent_rate = -self._amplitude * self._omega**2 * (
+                self._time_scale**2) * np.sin(phase)
+            tangent_acceleration = -self._amplitude * self._omega**3 * (
+                self._sign * self._time_scale**3) * np.cos(phase)
+            tangent_acceleration = (tangent_acceleration * phase_clock[1]**2
+                                    + tangent_rate * phase_clock[2])
+            tangent_rate *= phase_clock[1]
+            tangent_norm_sq = float(tangent @ tangent)
+            yaw = math.atan2(float(tangent[1]), float(tangent[0]))
+            cross_rate = float(tangent[0] * tangent_rate[1]
+                               - tangent[1] * tangent_rate[0])
+            yaw_rate = cross_rate / tangent_norm_sq
+            yaw_acceleration = (
+                float(tangent[0] * tangent_acceleration[1]
+                      - tangent[1] * tangent_acceleration[0]) / tangent_norm_sq
+                - 2.0 * float(tangent @ tangent_rate) * cross_rate
+                / tangent_norm_sq**2)
+        progress = float(np.clip(elapsed / self.duration, 0., 1.))
+        lobe_index = min(int(progress * self._lobe_count), self._lobe_count - 1)
+        return {
+            "position": position,
+            "velocity": velocity,
+            "acceleration": acceleration,
+            "jerk": jerk,
+            "snap": snap,
+            "rotation": _yaw_rotation(yaw),
+            "yaw": yaw,
+            "yaw_rate": yaw_rate,
+            "yaw_acceleration": yaw_acceleration,
+            "phase": ("waiting" if now < self.start_time else
+                      "complete" if now >= self.end_time else "figure_eight"),
+            "progress": progress,
+            "lobe_index": lobe_index,
+        }
 
     @property
     def entry_position(self):
@@ -227,6 +401,15 @@ class PayloadFigureEightReference:
 
     @property
     def initial_yaw(self):
+        if self.config.figure_eight_style == "matlab_sine":
+            if self.config.figure_eight_lock_yaw:
+                return 0.0
+            sign = 1. if self.config.direction == "ccw" else -1.
+            return math.atan2(
+                sign * self.config.figure_eight_amplitude_y_m
+                * self.config.figure_eight_omega_y_radps,
+                sign * self.config.figure_eight_amplitude_x_m
+                * self.config.figure_eight_omega_x_radps)
         return -.5*self._sign*math.pi
 
     @property
@@ -235,6 +418,8 @@ class PayloadFigureEightReference:
 
     def evaluate(self, now):
         now = _scalar(now, "now")
+        if self.config.figure_eight_style == "matlab_sine":
+            return self._evaluate_matlab_sine(now)
         elapsed = float(np.clip(now-self.start_time, 0., self.duration))
         lobe = min(int(elapsed/self._lobe_duration), self._lobe_count-1)
         local_elapsed = elapsed-lobe*self._lobe_duration

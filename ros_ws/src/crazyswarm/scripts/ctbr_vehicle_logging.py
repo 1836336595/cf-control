@@ -328,6 +328,10 @@ class VehicleLoggingMixin:
                 "desired_link_direction", "raw_desired_link_direction",
                 "link_direction_error", "raw_link_force",
                 "kinematic_perpendicular_force",
+                "nominal_link_direction", "nominal_link_rate",
+                "nominal_link_acceleration_perp", "pos_fast_position_error",
+                "pos_fast_velocity_error", "pos_fast_perp_force_raw",
+                "pos_fast_perp_force",
                 "payload_desired_force", "payload_desired_moment"):
             if prefix in target:
                 self._with_xyz(row, prefix, target[prefix])
@@ -341,6 +345,9 @@ class VehicleLoggingMixin:
                 row["limited_link_force_" + axis] = math.nan
         for field in ("link_force_rate_limited", "link_force_magnitude_limited"):
             row[field] = int(bool(target[field])) if field in target else math.nan
+        for field in ("pos_fast_force_magnitude_limited", "pos_fast_force_rate_limited",
+                      "native_pid_active", "disable_static_transport_feedback"):
+            row[field] = int(bool(target.get(field, False)))
         row["payload_control_dt_s"] = float(target.get("payload_control_dt_s", math.nan))
         if "desired_tension" in target:
             row["desired_tension_n"] = float(target["desired_tension"])
@@ -378,6 +385,21 @@ class VehicleLoggingMixin:
         row["payload_attitude_reference_progress"] = float(
             target.get("payload_attitude_reference_progress", math.nan))
         row["payload_transport_force_mode"] = str(target.get("payload_transport_force_mode", ""))
+        row["null_space_mode_active"] = str(target.get("null_space_mode_active", ""))
+        row["payload_yaw_integral_active"] = int(bool(
+            target.get("payload_yaw_integral_active", False)))
+        for name in ("error_rad", "moment_nm", "rate_nmps"):
+            row["payload_yaw_integral_" + name] = float(
+                target.get("payload_yaw_integral_" + name, math.nan))
+        row["payload_yaw_integral_saturated"] = int(bool(
+            target.get("payload_yaw_integral_saturated", False)))
+        for field in (
+                "inter_uav_dist_min_m", "inter_uav_dist_12_m",
+                "inter_uav_dist_13_m", "inter_uav_dist_23_m",
+                "null_space_target_rms_n", "null_space_applied_rms_n",
+                "null_space_rate_rms_nps", "null_space_wrench_residual_inf",
+                "potential_energy_total"):
+            row[field] = float(target.get(field, math.nan))
         for field in ("payload_trajectory_mode", "payload_trajectory_phase"):
             row[field] = str(target.get(field, ""))
         for field in ("payload_circle_progress", "payload_trajectory_progress", "payload_circle_radius_m", "payload_circle_yaw_rad",
@@ -397,6 +419,12 @@ class VehicleLoggingMixin:
             self._with_xyz(row, prefix, command.get(prefix, np.zeros(3)))
         row["transport_feedback_controller"] = str(command.get(
             "transport_feedback_controller", "differential_integral"))
+        row["independent_repulsion_active"] = int(bool(
+            command.get("independent_repulsion_active", False)))
+        row["independent_repulsion_raw_norm_mps2"] = float(
+            command.get("independent_repulsion_raw_norm_mps2", 0.0))
+        self._with_xyz(row, "independent_repulsion_accel",
+                       command.get("independent_repulsion_accel", np.zeros(3)))
         row["transport_full_pid_freeze_reason"] = str(command.get(
             "transport_full_pid_freeze_reason", "inactive_mode"))
         row["transport_full_pid_integral_gate_m"] = float(command.get(
