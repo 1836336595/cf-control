@@ -307,7 +307,7 @@ slung_payload:
     - [-0.040, -0.030, 0.025]   # CF5：-x/-y 顶点
 
   # 负载位置外环，对应 MATLAB loadController.kx/kv/ki/c1。
-  position_gain: [4.0, 4.0, 5.0]
+  position_gain: [5.0, 5.0, 6.0]
   velocity_gain: [3.12, 3.12, 3.12]
   integral_gain: [1.60, 1.60, 1.60]
   integral_limit: [0.50, 0.50, 0.50]
@@ -324,7 +324,7 @@ slung_payload:
   # 仅 velocity_free_beta，完整接管后非降落阶段启用的慢速偏航静差积分。
   transport_yaw_integral:
     enabled: true
-    gain_nm_per_rad_s: 0.001
+    gain_nm_per_rad_s: 0.0006      # 原为 0.001，放缓积分以把 Yaw RMS 压回 ~3° 以内
     limit_nm: 0.0012
     rate_limit_nmps: 0.00015
 
