@@ -290,8 +290,8 @@ slung_payload:
   transport_fault_confirm_s: 2.20  # 预测靠近/掉高/持续横向速率饱和的确认时间。
   # 保留预抬输出相对协同模型的竖直差额，用有界 I 项慢调，不重复叠加负载重量。
   transport_support_trim_limit_n: 0.25 # 普通 I 上限；接管时在总推力余量内继承完整实测残差。
-  transport_support_integral_gain_npm_s: 0.20
-  transport_support_trim_rate_nps: 0.03
+  transport_support_integral_gain_npm_s: 0.05
+  transport_support_trim_rate_nps: 0.015
   # 仅 pos_fast / coupled（关闭单机 native_position_pid 时）生效：
   # 允许各机保留有符号推力偏置（避免 0 下界把各机个体推力差抹平），并用零和慢速姿态差分 Z-trim 消除 roll/pitch 静差。
   transport_support_trim_lower_limit_n: -0.12
@@ -307,7 +307,7 @@ slung_payload:
     - [-0.040, -0.030, 0.025]   # CF5：-x/-y 顶点
 
   # 负载位置外环，对应 MATLAB loadController.kx/kv/ki/c1。
-  position_gain: [3.0, 3.0, 3.75]
+  position_gain: [4.0, 4.0, 5.0]
   velocity_gain: [3.12, 3.12, 3.12]
   integral_gain: [1.60, 1.60, 1.60]
   integral_limit: [0.50, 0.50, 0.50]
